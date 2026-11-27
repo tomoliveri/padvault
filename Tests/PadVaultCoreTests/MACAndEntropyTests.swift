@@ -94,6 +94,15 @@ struct EntropyHealthTests {
         #expect(throws: PadVaultError.self) { _ = try HealthTestedSource(ConstantSource()) }
     }
 
+    @Test("A raw stage fails when measured min-entropy drops below what it is credited")
+    func rawStageUnderClaim() throws {
+        // BiasedSource carries ≈ 3.3 bits/byte; crediting 6 must fail at start-up.
+        #expect(throws: PadVaultError.self) {
+            _ = try HealthTestedSource(BiasedSource(), assumedEntropyPerByte: 6)
+        }
+        _ = try HealthTestedSource(BiasedSource(), assumedEntropyPerByte: 1.5)
+    }
+
     @Test("/dev/random passes start-up and a 1 MiB statistics window")
     func systemPasses() throws {
         let reports = try EntropyConfiguration.system.selfTest()

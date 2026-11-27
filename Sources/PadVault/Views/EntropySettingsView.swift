@@ -5,15 +5,11 @@ import SwiftUI
 struct EntropySettingsView: View {
     @Environment(AppState.self) private var state
 
-    enum Mode: String, CaseIterable, Identifiable {
-        case mixed = "Hardware TRNG ⊕ System (recommended)"
-        case hardware = "Hardware TRNG only"
-        case system = "System /dev/random only"
-        var id: String { rawValue }
-    }
-
-    @ViewState private var mode = Mode.system
+    @ViewState private var useHardware = false
     @ViewState private var devicePath = ""
+    @ViewState private var profile = HardwareProfile.conditioned
+    @ViewState private var useSystem = true
+    @ViewState private var useWebcam = false
     @ViewState private var devices: [String] = []
     @ViewState private var reports: [EntropyReport] = []
     @ViewState private var testError: String?
@@ -21,54 +17,63 @@ struct EntropySettingsView: View {
 
     var body: some View {
         Form {
-            Section("Entropy source for new keys") {
-                Picker("Source", selection: $mode) {
-                    ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.radioGroup)
-                if mode != .system {
-                    LabeledContent("TRNG device") {
+            Section {
+                Toggle("Hardware TRNG (USB)", isOn: $useHardware)
+                if useHardware {
+                    LabeledContent("Device") {
                         HStack {
                             Picker("", selection: $devicePath) {
                                 Text("Choose…").tag("")
                                 ForEach(devices, id: \.self) { Text($0).tag($0) }
-                                if !devicePath.isEmpty && !devices.contains(devicePath) { Text(devicePath).tag(devicePath) }
+                                if !devicePath.isEmpty && !devices.contains(devicePath) {
+                                    Text(devicePath).tag(devicePath)
+                                }
                             }
                             .labelsHidden()
                             Button("Refresh") { devices = EntropyConfiguration.availableSerialDevices() }
                         }
                     }
                     TextField("Custom device path", text: $devicePath, prompt: Text("/dev/cu.usbmodem…"))
+                    Picker("Output type", selection: $profile) {
+                        ForEach(HardwareProfile.allCases) { Text($0.title).tag($0) }
+                    }
+                    Text(profileExplanation).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(explanation).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+                Toggle("Webcam sensor noise (experimental)", isOn: $useWebcam)
+                if useWebcam {
+                    Text(
+                        "Uses frame-to-frame sensor noise from the default camera. Frames are never stored, and nothing is hashed: the noise is measured, health-tested and run through a Toeplitz extractor. The camera light comes on while keys are generated. Point it at a dim, static scene (a blank wall). With the lens fully covered, many cameras clamp to black and give too little noise."
+                    )
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+
+                Toggle("System /dev/random (kernel CSPRNG)", isOn: $useSystem)
+                Text(
+                    "Fast, but only computationally secure: if P = NP its output may be predictable. Keep it on as a safety net. XORing it in never makes keys weaker."
+                )
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+                summary
                 HStack {
                     Spacer()
-                    Button("Apply") { apply() }.disabled(mode != .system && devicePath.isEmpty)
+                    Button("Apply") { state.entropy = current }.disabled(!current.isValid)
                 }
+            } header: {
+                Text("Entropy sources for new keys (all enabled sources are XORed)")
             }
 
-            Section("Self-test (1 MiB, discarded)") {
+            Section("Self-test (1 MiB of output, discarded)") {
                 HStack {
-                    Button(testing ? "Testing…" : "Run Health Tests") { runTest() }.disabled(testing)
+                    Button(testing ? "Testing…" : "Run Health Tests") { runTest() }
+                        .disabled(testing || !current.isValid)
                     Spacer()
                 }
-                ForEach(reports, id: \.source) { r in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label(r.source, systemImage: r.passed ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                            .foregroundStyle(r.passed ? .green : .red)
-                        Text(
-                            String(
-                                format:
-                                    "χ² = %.1f (z = %+.2f)  ·  monobit z = %+.2f  ·  RCT cut-off %d  ·  APT cut-off %d/512  ·  %@/s",
-                                r.chiSquare, r.chiSquareZ, r.monobitZ, r.repetitionCutoff, r.adaptiveProportionCutoff,
-                                Format.bytes(UInt64(r.bytesPerSecond)))
-                        )
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                }
+                ForEach(reports, id: \.source) { ReportRow(report: $0) }
                 if let testError { WarningText(text: testError) }
                 Text(
-                    "Health tests catch a stuck, disconnected or grossly biased source. No statistical test can prove bytes are truly random."
+                    "Health tests catch a stuck, disconnected or grossly biased source. Raw stages also check the measured min-entropy against what is credited. No statistical test can prove bytes are truly random."
                 )
                 .font(.caption).foregroundStyle(.secondary)
             }
@@ -82,7 +87,7 @@ struct EntropySettingsView: View {
                     }
                 }
                 Text(
-                    "Every key ID ever used to encrypt is recorded here; PadVault refuses to encrypt with any of them again. It holds random IDs and dates only — no key material. Back it up; deleting it removes reuse protection."
+                    "Every key ID ever used to encrypt is recorded here, and PadVault refuses to encrypt with any of them again. It holds random IDs and dates only, no key material. Back it up; deleting it removes reuse protection."
                 )
                 .font(.caption).foregroundStyle(.secondary)
             }
@@ -92,41 +97,55 @@ struct EntropySettingsView: View {
         .onAppear(perform: load)
     }
 
-    private var explanation: String {
-        switch mode {
-        case .mixed:
-            return
-                "Each key byte is TRNG ⊕ /dev/random. If the TRNG is honest, keys are information-theoretically secure; if it is faulty or back-doored, they are still as strong as the kernel CSPRNG."
-        case .hardware:
-            return
-                "Bytes come only from the USB TRNG (e.g. a TrueRNG-class device presenting /dev/cu.usbmodem*). It must output full-entropy (conditioned) bytes or the health tests will reject it. Throughput is typically 50–400 KB/s, so large vaults take hours."
-        case .system:
-            return
-                "macOS /dev/random is a kernel CSPRNG seeded from hardware noise. Fast, but only computationally secure — if P = NP, its output may be predictable. Use for testing and low-stakes vaults."
+    @ViewBuilder private var summary: some View {
+        let c = current
+        if !c.isValid {
+            WarningText(text: "Enable at least one source.")
+        } else if !c.isInformationTheoretic {
+            WarningText(text: "No physical source: keys will be only computationally secure.")
+        } else if c.relyOnExperimental {
+            WarningText(text: "The webcam is the only physical source. It's experimental, so prefer adding a hardware TRNG.")
+        } else {
+            Label(
+                "Physical entropy source enabled: keys can be information-theoretically secure.",
+                systemImage: "checkmark.seal.fill"
+            )
+            .foregroundStyle(.green)
         }
+    }
+
+    private var profileExplanation: String {
+        switch profile {
+        case .conditioned:
+            return
+                "For devices that output full-entropy bytes. Health-tested at 8 bits/byte. Note that the device's own conditioning may use a hash."
+        case .oneRNGRaw:
+            return
+                "PadVault switches the OneRNG to raw avalanche noise (cmd4), skipping its CRC whitener, measures the entropy, and extracts with its own Toeplitz extractor. No hash anywhere."
+        case .rawSerial:
+            return
+                "For other devices streaming raw noise as soon as they're opened. The entropy is measured (with a 2× safety margin, at most 2 bits/byte) and then extracted."
+        }
+    }
+
+    private var current: EntropyConfiguration {
+        EntropyConfiguration(
+            hardware: useHardware ? .init(devicePath: devicePath, profile: profile) : nil,
+            useSystem: useSystem, useWebcam: useWebcam)
     }
 
     private func load() {
         devices = EntropyConfiguration.availableSerialDevices()
-        switch state.entropy {
-        case .system: mode = .system
-        case let .hardware(p): mode = .hardware; devicePath = p
-        case let .mixed(p): mode = .mixed; devicePath = p
-        }
+        let e = state.entropy
+        useHardware = e.hardware != nil
+        devicePath = e.hardware?.devicePath ?? ""
+        profile = e.hardware?.profile ?? .conditioned
+        useSystem = e.useSystem
+        useWebcam = e.useWebcam
     }
-
-    private func current() -> EntropyConfiguration {
-        switch mode {
-        case .system: return .system
-        case .hardware: return .hardware(devicePath: devicePath)
-        case .mixed: return .mixed(devicePath: devicePath)
-        }
-    }
-
-    private func apply() { state.entropy = current() }
 
     private func runTest() {
-        let config = current()
+        let config = current
         testing = true
         testError = nil
         reports = []
@@ -140,5 +159,31 @@ struct EntropySettingsView: View {
                 }
             }
         }
+    }
+}
+
+private struct ReportRow: View {
+    let report: EntropyReport
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(report.source, systemImage: report.passed ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .foregroundStyle(report.passed ? .green : .red)
+            Text(detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
+    private var detail: String {
+        let rate = Format.bytes(UInt64(report.bytesPerSecond))
+        if report.isRawStage {
+            return String(
+                format: "raw · min-entropy ≈ %.2f bits/byte, credited %.2f · RCT %d · APT %d/512 · %@/s",
+                report.minEntropyEstimate, report.assumedEntropy, report.repetitionCutoff,
+                report.adaptiveProportionCutoff, rate)
+        }
+        return String(
+            format: "χ² = %.1f (z = %+.2f) · monobit z = %+.2f · RCT %d · APT %d/512 · %@/s",
+            report.chiSquare, report.chiSquareZ, report.monobitZ, report.repetitionCutoff,
+            report.adaptiveProportionCutoff, rate)
     }
 }

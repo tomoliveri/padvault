@@ -37,6 +37,9 @@ Native macOS SwiftUI app (SwiftPM, no Xcode project) for One-Time Pad vaults: a 
 ## Gotchas
 
 - Laptop has only the Command Line Tools (macOS 27 SDK): SwiftUI's `@State` macro plugin is missing, so views use `@ViewState` (typealias in `Views/Pickers.swift`).
-- CLT SwiftPM sometimes fails incremental test builds with `plugin for module 'TestingMacros' not found`. `make test` / `make integration` avoid it by building tests in a fresh scratch dir (`.build/tests`).
+- With the CLT, `plugin for module 'TestingMacros' not found` often **masks a real compile error** in the tests. Run `swift test 2>&1 | grep error: | grep -v TestingMacros` to find it. `make test` builds in a fresh scratch dir (`.build/tests`).
+- Inside `#expect(...)`, use closures rather than key paths with rethrowing functions (`allSatisfy { $0.passed }`, not `allSatisfy(\.passed)`), or the macro reports an unhandled throw.
+- Debug builds run the Toeplitz extractor about 100× slower. Keep test volumes small, and never call `tcdrain` on serial devices (it hangs on ptys used to emulate a OneRNG in tests).
+- `WebcamEntropySource` needs camera permission (`NSCameraUsageDescription` + `com.apple.security.device.camera`). Tests never open the camera.
 - `hdiutil attach -nomount` / `detach -force` are deprecated on macOS 27. `RAMDiskManager` uses `diskutil image attach --noMount` / `diskutil eject force`, with `hdiutil` as the fallback.
 - A real `~/Library/Application Support/PadVault/key-ledger.jsonl` is live user state. Tests use temp support dirs, so never point tests at the real one.

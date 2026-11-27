@@ -180,8 +180,11 @@ struct EntropySummary: View {
         if !state.entropy.isInformationTheoretic {
             WarningText(
                 text:
-                    "macOS /dev/random is a kernel CSPRNG. Keys from it are only computationally secure — the very assumption PadVault exists to avoid. Connect a hardware TRNG for information-theoretic security."
+                    "macOS /dev/random is a kernel CSPRNG. Keys from it are only computationally secure, which is the very assumption PadVault exists to avoid. Connect a hardware TRNG for information-theoretic security."
             )
+        } else if state.entropy.relyOnExperimental {
+            WarningText(
+                text: "The only physical entropy source is the experimental webcam source. Prefer adding a hardware TRNG.")
         }
     }
 }

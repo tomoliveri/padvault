@@ -50,6 +50,7 @@ PadVault uses only information-theoretic constructions:
 | Confidentiality | One-Time Pad (XOR) | none (needs a truly random key) |
 | Integrity / authenticity | Wegman–Carter one-time polynomial MAC over GF(2⁶¹−1), 4 lanes | none: forgery probability is bounded mathematically |
 | Splitting keys | Shamir's secret sharing over GF(2⁸) | none: K−1 shares reveal nothing |
+| Turning raw physical noise into key bytes | Toeplitz-matrix extractor (Leftover Hash Lemma) | none: needs a correct min-entropy estimate |
 | Key reuse prevention | Local ledger of random key IDs | none: no hashes of key material |
 
 There are **no** block ciphers, stream ciphers, hashes, KDFs or software PRNGs anywhere in the key or data path.
@@ -91,15 +92,18 @@ There are **no** block ciphers, stream ciphers, hashes, KDFs or software PRNGs a
 > [!CAUTION]
 > **macOS `/dev/random` is not raw hardware entropy.** On macOS, `/dev/random` and `/dev/urandom` are the same kernel CSPRNG (seeded from hardware noise sources). Its output is only *computationally* unpredictable, which is exactly the kind of security PadVault assumes might fail. Pads from `/dev/random` are fine for testing but **are not information-theoretically secure.**
 
-PadVault offers three sources (Entropy & Ledger in the sidebar):
+Enable any combination of sources (Entropy & Ledger in the sidebar). **All enabled sources are XORed**, so keys are at least as strong as the best one:
 
-| Mode | Information-theoretic? | Notes |
+| Source | Information-theoretic? | Notes |
 |---|---|---|
-| **Hardware TRNG ⊕ System** (recommended) | Yes, if the TRNG is honest | XOR of independent sources is at least as strong as the better one. A faulty or back-doored TRNG still leaves you with CSPRNG-strength keys. |
-| Hardware TRNG only | Yes, if the TRNG is honest | Any USB TRNG that shows up as `/dev/cu.usbmodem*` and outputs full-entropy bytes. |
-| System `/dev/random` | **No** | Fast. For testing and low-stakes use. |
+| **OneRNG** (open hardware), raw avalanche mode | Yes, if the device is honest | PadVault bypasses the device's CRC whitener and runs the raw noise through its own **Toeplitz extractor**. No hash anywhere. |
+| Other USB TRNG (conditioned or raw) | Yes, if the device is honest | Any device that shows up as `/dev/cu.usbmodem*`. |
+| Webcam sensor noise (*experimental*) | Yes, if the entropy estimate holds | Frame-to-frame sensor noise → entropy estimate with a 2× margin → Toeplitz extractor. Frames are never stored. Use it as an *extra* source. |
+| System `/dev/random` | **No** | Kernel CSPRNG. Keep it on as a safety net. |
 
-See [docs/ENTROPY.md](docs/ENTROPY.md) for device notes, throughput, and what the health tests can and can't tell you.
+**Recommended:** OneRNG + `/dev/random` (optionally + webcam). Raw physical noise is never hashed. It goes through a Toeplitz-matrix randomness extractor, whose guarantee (the Leftover Hash Lemma) is information-theoretic. Online randomness services are deliberately unsupported: the remote side sees your key, and transport is TLS.
+
+See [docs/ENTROPY.md](docs/ENTROPY.md) for the pipeline, device notes, throughput, and what the health tests can and can't tell you.
 
 ## Requirements
 
@@ -111,7 +115,7 @@ See [docs/ENTROPY.md](docs/ENTROPY.md) for device notes, throughput, and what th
 ## Build and run
 
 ```sh
-make test          # unit tests (35, no system changes)
+make test          # unit tests (no system changes)
 make integration   # + full lifecycle tests: mounts/ejects small RAM disks
 make app           # build/PadVault.app (release, ad-hoc signed, Hardened Runtime)
 make run           # build and open
@@ -124,12 +128,14 @@ PadVault is **deliberately not sandboxed**. It runs `diskutil`/`hdiutil`/`tar`, 
 ## Repository layout
 
 ```
-Sources/PadVaultCore/      engine: no dependencies beyond Foundation/Darwin
+Sources/PadVaultCore/      engine: no third-party dependencies (system frameworks only)
   OTPEngine.swift            streaming XOR + tags, ledger-enforced one-time use
   PolyMAC.swift              Wegman–Carter MAC over GF(2^61−1)
   ShamirSecretSharing.swift  GF(2^8) split/combine (streaming)
   KeyMaterial.swift          key/share readers, key generator
-  Entropy.swift              /dev/random, serial TRNG, XOR mix, health-tested wrapper
+  Entropy.swift              sources (/dev/random, serial TRNG, OneRNG), XOR mix, raw pipeline, config
+  ToeplitzExtractor.swift    information-theoretic randomness extractor
+  WebcamEntropySource.swift  experimental camera sensor-noise source
   HealthTests.swift          SP 800-90B RCT/APT, χ², monobit
   KeyLedger.swift            append-only used-key log
   RAMDiskManager.swift       RAM-backed APFS volumes, hardening, scrub + eject
@@ -145,7 +151,7 @@ docs/                      threat model, file format, entropy, operations
 
 | Brief | PadVault | Why |
 |---|---|---|
-| "`/dev/random` (hardware entropy)" | `/dev/random` *plus* hardware TRNG and XOR modes, with clear labelling | On macOS `/dev/random` is a CSPRNG and isn't information-theoretic. |
+| "`/dev/random` (hardware entropy)" | `/dev/random` *plus* hardware TRNG, OneRNG raw mode and webcam noise, XOR-combined, with clear labelling | On macOS `/dev/random` is a CSPRNG and isn't information-theoretic. Raw sources use a Toeplitz extractor, never a hash. |
 | Track "used key hashes" | Track **random key IDs** | Under the threat model a hash of the key leaks up to 256 bits of the pad. |
 | No integrity mentioned | **Wegman–Carter one-time MAC** (ciphertext + plaintext tags) | OTP is malleable. Without authentication, tampered vaults would be extracted. |
 | Vault size = data size | **Fixed-capacity padding** | OTP reveals message length. Padding limits that to the chosen capacity. |

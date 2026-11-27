@@ -4,6 +4,17 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- Toeplitz-matrix randomness extractor (information-theoretic, via the Leftover Hash Lemma) and a raw-source pipeline: min-entropy estimate with a 2× margin, health tests tuned to the credited entropy, extraction, then full-entropy health tests.
+- OneRNG support in raw avalanche mode (`cmd4`), bypassing the device's CRC whitener.
+- Generic raw-noise serial device profile.
+- Experimental webcam sensor-noise entropy source (temporal luma differences; frames never stored).
+- Entropy sources can now be combined freely; every enabled source is XORed.
+
+### Changed
+- `EntropyConfiguration` is now a struct (hardware + profile, system, webcam). Saved settings from 0.1.0 fall back to System.
+- Health-test cut-offs scale with the credited entropy; raw stages check the min-entropy estimate continuously.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added

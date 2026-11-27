@@ -14,12 +14,14 @@ public enum HealthTests {
     public static let aptWindow = 512
 
     /// RCT cutoff C = 1 + ⌈−log2(α) / H⌉.
-    public static var repetitionCutoff: Int { 1 + Int((-alphaLog2 / assumedEntropyPerByte).rounded(.up)) }
+    public static func repetitionCutoff(entropyPerByte h: Double) -> Int {
+        1 + Int((-alphaLog2 / h).rounded(.up))
+    }
 
     /// APT cutoff C = 1 + CRITBINOM(W, 2^-H, 1 − α), computed from the binomial upper tail.
-    public static let adaptiveProportionCutoff: Int = {
+    public static func adaptiveProportionCutoff(entropyPerByte h: Double) -> Int {
         let w = aptWindow
-        let p = pow(2.0, -assumedEntropyPerByte)
+        let p = min(pow(2.0, -h), 1 - 1e-12)
         let alpha = pow(2.0, alphaLog2)
         func logPMF(_ k: Int) -> Double {
             lgamma(Double(w + 1)) - lgamma(Double(k + 1)) - lgamma(Double(w - k + 1))
@@ -34,14 +36,30 @@ public enum HealthTests {
             tail = next
             k -= 1
         }
-        return 1 + k
-    }()
+        return min(w, 1 + k)
+    }
+
+    /// Cut-offs for full-entropy (H = 8) output.
+    public static let repetitionCutoff = repetitionCutoff(entropyPerByte: 8)
+    public static let adaptiveProportionCutoff = adaptiveProportionCutoff(entropyPerByte: 8)
+
+    /// NIST SP 800-90B §6.3.1 most-common-value min-entropy estimate, in bits
+    /// per byte, using the 99% upper confidence bound on the top frequency.
+    /// It only sees bias, not correlation — callers apply a safety factor.
+    public static func mostCommonValueEstimate(_ counts: [Int]) -> Double {
+        let n = counts.reduce(0, +)
+        guard n > 1, let top = counts.max() else { return 0 }
+        let p = Double(top) / Double(n)
+        let upper = min(1, p + 2.576 * (p * (1 - p) / Double(n - 1)).squareRoot())
+        return -log2(upper)
+    }
 
     public struct RepetitionCount {
         public let cutoff: Int
         private var last: Int = -1
         private var run = 0
         public init(cutoff: Int = HealthTests.repetitionCutoff) { self.cutoff = cutoff }
+        public init(entropyPerByte h: Double) { cutoff = HealthTests.repetitionCutoff(entropyPerByte: h) }
         /// Returns false on failure.
         @inline(__always)
         public mutating func feed(_ b: UInt8) -> Bool {
@@ -59,6 +77,10 @@ public enum HealthTests {
         public init(window: Int = HealthTests.aptWindow, cutoff: Int = HealthTests.adaptiveProportionCutoff) {
             self.window = window
             self.cutoff = cutoff
+        }
+        public init(entropyPerByte h: Double) {
+            window = HealthTests.aptWindow
+            cutoff = HealthTests.adaptiveProportionCutoff(entropyPerByte: h)
         }
         @inline(__always)
         public mutating func feed(_ b: UInt8) -> Bool {
@@ -109,6 +131,13 @@ public struct EntropyReport: Sendable, Equatable {
     public var monobitZ: Double
     public var repetitionCutoff: Int
     public var adaptiveProportionCutoff: Int
+    /// Most-common-value min-entropy estimate of this window (bits/byte).
+    public var minEntropyEstimate: Double
+    /// Entropy per byte this stage is assumed to deliver (8 = full entropy).
+    public var assumedEntropy: Double
+    /// Raw stages are judged on RCT/APT and the min-entropy estimate;
+    /// full-entropy stages also on χ² and monobit.
+    public var isRawStage: Bool
     public var bytesPerSecond: Double
     public var passed: Bool
 }
