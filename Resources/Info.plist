@@ -26,6 +26,8 @@
 	<string>14.0</string>
 	<key>NSCameraUsageDescription</key>
 	<string>PadVault can use image-sensor noise from the camera as an extra entropy source for new keys (experimental, off by default). Frames are never stored.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PadVault can use the microphone's electronic noise floor as an entropy source for new keys. Audio is never recorded or stored.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

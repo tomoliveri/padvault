@@ -10,6 +10,9 @@ struct EntropySettingsView: View {
     @ViewState private var profile = HardwareProfile.conditioned
     @ViewState private var useSystem = true
     @ViewState private var useWebcam = true
+    @ViewState private var useMicrophone = true
+    @ViewState private var useTimingJitter = true
+    @ViewState private var skipped: [String] = []
     @ViewState private var autoDetect = true
     @ViewState private var detected: [DetectedTRNG] = []
     @ViewState private var devices: [String] = []
@@ -58,8 +61,23 @@ struct EntropySettingsView: View {
                 Toggle("Webcam sensor noise (default)", isOn: $useWebcam)
                 if useWebcam {
                     Text(
-                        "Frame-to-frame sensor noise from the default camera. Frames are never stored, and nothing is hashed: the noise is measured (with a 2× safety margin), health-tested and run through a Toeplitz extractor. The camera light comes on while keys are generated. Point it at a dim, static scene such as a blank wall. With the lens fully covered, many cameras clamp to black and give too little noise. A hardware TRNG is stronger if you have one."
+                        "Frame-to-frame sensor noise from the default camera. Frames are never stored, and nothing is hashed: the noise is measured (with a 2× safety margin), health-tested and run through a Toeplitz extractor. The camera light comes on while keys are generated. Point it at a dim, static scene such as a blank wall. If your camera's noise reduction leaves little noise, PadVault simply uses more frames per key byte (slower), or skips the camera and uses the other sources."
 
+                    )
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+
+                Toggle("Microphone noise floor", isOn: $useMicrophone)
+                if useMicrophone {
+                    Text(
+                        "The least-significant bits of the audio converter's noise. Audio is never recorded or stored. Quieter rooms are better. The orange microphone indicator shows while keys are generated."
+                    )
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle("CPU timing jitter", isOn: $useTimingJitter)
+                if useTimingJitter {
+                    Text(
+                        "Timing variation of a short memory walk, as in Linux's jitterentropy. Works on every Mac with no permission. Credited conservatively, since part of the variation is hard-to-model CPU state rather than pure physics."
                     )
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -84,13 +102,14 @@ struct EntropySettingsView: View {
                 Text("Entropy sources for new keys (all enabled sources are XORed)")
             }
 
-            Section("Self-test (1 MiB of output, discarded)") {
+            Section("Self-test (128 KiB of output, discarded)") {
                 HStack {
                     Button(testing ? "Testing…" : "Run Health Tests") { runTest() }
                         .disabled(testing || !current.isValid)
                     Spacer()
                 }
                 ForEach(reports, id: \.source) { ReportRow(report: $0) }
+                ForEach(skipped, id: \.self) { WarningText(text: $0) }
                 if let testError { WarningText(text: testError) }
                 Text(
                     "Health tests catch a stuck, disconnected or grossly biased source. Raw stages also check the measured min-entropy against what is credited. No statistical test can prove bytes are truly random."
@@ -156,7 +175,8 @@ struct EntropySettingsView: View {
     private var current: EntropyConfiguration {
         EntropyConfiguration(
             hardware: useHardware ? .init(devicePath: devicePath, profile: profile) : nil,
-            useSystem: useSystem, useWebcam: useWebcam, autoDetectHardware: autoDetect)
+            useSystem: useSystem, useWebcam: useWebcam, useMicrophone: useMicrophone,
+            useTimingJitter: useTimingJitter, autoDetectHardware: autoDetect)
     }
 
     private func load() {
@@ -169,6 +189,8 @@ struct EntropySettingsView: View {
         profile = e.hardware?.profile ?? .conditioned
         useSystem = e.useSystem
         useWebcam = e.useWebcam
+        useMicrophone = e.useMicrophone
+        useTimingJitter = e.useTimingJitter
     }
 
     private func runTest() {
@@ -176,12 +198,15 @@ struct EntropySettingsView: View {
         testing = true
         testError = nil
         reports = []
+        skipped = []
         Task.detached {
             let result = Result { try config.selfTest() }
             await MainActor.run {
                 testing = false
                 switch result {
-                case let .success(r): reports = r
+                case let .success(r):
+                    reports = r.reports
+                    skipped = r.skipped
                 case let .failure(e): testError = e.localizedDescription
                 }
             }

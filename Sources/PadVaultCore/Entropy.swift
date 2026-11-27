@@ -9,6 +9,13 @@ public protocol EntropySource: AnyObject {
     /// resulting pad can be information-theoretically secure.
     var isPhysical: Bool { get }
     func fill(_ buffer: UnsafeMutableRawBufferPointer) throws
+    /// Drops samples buffered before now (capture-based sources), so rate
+    /// measurements reflect live throughput.
+    func discardBuffered()
+}
+
+extension EntropySource {
+    public func discardBuffered() {}
 }
 
 // MARK: - Devices
@@ -131,6 +138,8 @@ public final class HealthTestedSource: EntropySource {
         try feed(UnsafeRawBufferPointer(buffer))
     }
 
+    public func discardBuffered() { inner.discardBuffered() }
+
     private func feed(_ bytes: UnsafeRawBufferPointer) throws {
         var i = 0
         while i < bytes.count {
@@ -222,10 +231,13 @@ public final class XORMixSource: EntropySource {
 public final class EntropyPipeline: EntropySource {
     private let output: any EntropySource
     public let monitors: [HealthTestedSource]
+    /// Optional sources that were unavailable or too weak, with the reason.
+    public let skipped: [String]
 
-    init(output: any EntropySource, monitors: [HealthTestedSource]) {
+    init(output: any EntropySource, monitors: [HealthTestedSource], skipped: [String] = []) {
         self.output = output
         self.monitors = monitors
+        self.skipped = skipped
     }
 
     public var name: String { output.name }
@@ -243,30 +255,82 @@ public final class EntropyPipeline: EntropySource {
 /// margin for correlations the MCV estimator can't see.
 public enum RawSourcePipeline {
     public static let estimationBytes = 128 * 1024
-    public static let minimumEntropyPerByte = 0.25
+    /// Floor on credited entropy. With 64 KiB blocks this still yields > 512
+    /// output bits per block after the 2 × 64-bit security loss.
+    public static let minimumEntropyPerByte = 0.01
 
-    public static func build(raw: any EntropySource, claimedEntropyPerByte: Double) throws -> EntropyPipeline {
+    /// A raw source that passed estimation, ready to extract from.
+    public struct Measurement {
+        public let name: String
+        public let monitor: HealthTestedSource
+        /// Credited min-entropy per byte (after cap and 2× margin).
+        public let entropyPerByte: Double
+        /// Live raw throughput.
+        public let bytesPerSecond: Double
+    }
+
+    /// Estimates min-entropy, wraps the source in health tests tuned to the
+    /// credited rate, and measures live throughput for 0.5 s.
+    public static func measure(
+        raw: any EntropySource, claimedEntropyPerByte: Double,
+        estimationBytes: Int = RawSourcePipeline.estimationBytes
+    ) throws -> Measurement {
         let sample = SecureBuffer(count: estimationBytes)
         try raw.fill(sample.buffer)
-        var counts = [Int](repeating: 0, count: 256)
-        for b in UnsafeRawBufferPointer(sample.buffer) { counts[Int(b)] += 1 }
+        let estimate = HealthTests.windowedMinEntropyEstimate(UnsafeRawBufferPointer(sample.buffer))
         sample.wipe()
-        let estimate = HealthTests.mostCommonValueEstimate(counts)
         let h = min(claimedEntropyPerByte, estimate / 2)
         guard h >= minimumEntropyPerByte else {
             throw PadVaultError.entropyFailure(
                 String(
-                    format: "%@ has too little entropy (estimated %.2f bits/byte; need ≥ %.2f after the safety margin)",
+                    format:
+                        "%@ has too little entropy (worst-window estimate %.3f bits/byte; need ≥ %.3f before the 2× safety margin)",
                     raw.name, estimate, 2 * minimumEntropyPerByte))
         }
-        let rawMonitor = try HealthTestedSource(raw, assumedEntropyPerByte: h, label: "\(raw.name) [raw]")
-        let seed = try systemBytes(
-            ToeplitzExtractor.seedBytes(
-                inputBytes: ExtractedSource.blockBytes,
-                outputBytes: ToeplitzExtractor.outputBytes(inputBytes: ExtractedSource.blockBytes, entropyPerByte: h)))
-        let extracted = try ExtractedSource(rawMonitor, entropyPerByte: h, seed: seed)
-        let outMonitor = try HealthTestedSource(extracted, label: "\(raw.name) [extracted]")
-        return EntropyPipeline(output: outMonitor, monitors: [rawMonitor, outMonitor])
+        let monitor = try HealthTestedSource(raw, assumedEntropyPerByte: h, label: "\(raw.name) [raw]")
+        monitor.discardBuffered()
+        let chunk = SecureBuffer(count: 4096)
+        let start = Date()
+        var drawn = 0
+        while Date().timeIntervalSince(start) < 0.5 {
+            try monitor.fill(chunk.buffer)
+            drawn += chunk.count
+        }
+        chunk.wipe()
+        let rate = Double(drawn) / max(Date().timeIntervalSince(start), 1e-3)
+        return Measurement(name: raw.name, monitor: monitor, entropyPerByte: h, bytesPerSecond: rate)
+    }
+
+    /// Single raw source → extractor → full-entropy health tests.
+    public static func build(
+        raw: any EntropySource, claimedEntropyPerByte: Double,
+        estimationBytes: Int = RawSourcePipeline.estimationBytes
+    ) throws -> EntropyPipeline {
+        try pool([measure(raw: raw, claimedEntropyPerByte: claimedEntropyPerByte, estimationBytes: estimationBytes)])
+    }
+
+    /// Several independent raw sources → **one** extractor. Each block takes a
+    /// slice from every source sized to its measured throughput, and the
+    /// credited min-entropy of the slices adds up (the sources are physically
+    /// independent). Throughput is the sum of the sources, not the slowest one.
+    public static func pool(_ inputs: [Measurement]) throws -> EntropyPipeline {
+        guard !inputs.isEmpty else { throw PadVaultError.entropyFailure("no raw sources to extract from") }
+        let extracted: any EntropySource
+        let label: String
+        if inputs.count == 1, let only = inputs.first {
+            let block = ToeplitzExtractor.blockBytes(entropyPerByte: only.entropyPerByte)
+            let seed = try systemBytes(
+                ToeplitzExtractor.seedBytes(
+                    inputBytes: block,
+                    outputBytes: ToeplitzExtractor.outputBytes(inputBytes: block, entropyPerByte: only.entropyPerByte)))
+            extracted = try ExtractedSource(only.monitor, entropyPerByte: only.entropyPerByte, seed: seed, blockBytes: block)
+            label = only.name
+        } else {
+            extracted = try PooledExtractedSource(inputs.map { ($0.monitor, $0.entropyPerByte, $0.bytesPerSecond) })
+            label = inputs.map(\.name).joined(separator: " + ")
+        }
+        let outMonitor = try HealthTestedSource(extracted, label: "\(label) [extracted]", startupBytes: 16 * 1024)
+        return EntropyPipeline(output: outMonitor, monitors: inputs.map(\.monitor) + [outMonitor])
     }
 
     /// Extractor seeds come from `/dev/random`: independent of the device, and
@@ -322,36 +386,45 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
         }
     }
 
+    /// A pinned hardware TRNG. If it fails, key generation fails.
     public var hardware: Hardware?
+    /// When no device is pinned, use the best plugged-in known TRNG (see `TRNGDetector`).
+    public var autoDetectHardware: Bool
+    /// Image-sensor noise from the default camera.
+    public var useWebcam: Bool
+    /// The microphone's noise floor.
+    public var useMicrophone: Bool
+    /// CPU timing jitter (no permission needed).
+    public var useTimingJitter: Bool
     /// XOR in macOS `/dev/random` as a **safety net** beneath the physical
     /// sources. It is the kernel CSPRNG (only computationally secure), so it is
     /// never used on its own: XORing it in can't weaken a key, but if a
     /// physical source's entropy is overestimated it keeps the key from being
     /// guessable.
     public var useSystem: Bool
-    /// Image-sensor noise from the default camera (the default physical source).
-    public var useWebcam: Bool
-    /// When no device is pinned, use the best plugged-in known TRNG (see `TRNGDetector`).
-    public var autoDetectHardware: Bool
 
     public init(
         hardware: Hardware? = nil, useSystem: Bool = true, useWebcam: Bool = true,
-        autoDetectHardware: Bool = true
+        useMicrophone: Bool = true, useTimingJitter: Bool = true, autoDetectHardware: Bool = true
     ) {
         self.hardware = hardware
         self.useSystem = useSystem
         self.useWebcam = useWebcam
+        self.useMicrophone = useMicrophone
+        self.useTimingJitter = useTimingJitter
         self.autoDetectHardware = autoDetectHardware
     }
 
     public static let systemDevicePath = "/dev/random"
 
-    /// The default: webcam noise ⊕ any auto-detected hardware TRNG ⊕ `/dev/random` safety net.
+    /// The default: every physical source a Mac has (webcam, microphone, CPU
+    /// jitter, and any auto-detected TRNG), pooled by XOR, over a `/dev/random` safety net.
     public static let recommended = EntropyConfiguration()
 
     /// `/dev/random` alone. Not information-theoretic, and refused by
     /// `makeSource()`. Internal so only tests can use it, via the explicit bypass.
-    static let testingSystemOnly = EntropyConfiguration(useWebcam: false, autoDetectHardware: false)
+    static let testingSystemOnly = EntropyConfiguration(
+        useWebcam: false, useMicrophone: false, useTimingJitter: false, autoDetectHardware: false)
 
     /// This configuration with an auto-detected TRNG filled in (if any).
     public func resolved(detected: [DetectedTRNG]? = nil) -> EntropyConfiguration {
@@ -366,18 +439,20 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
     public static func hardware(devicePath: String, profile: HardwareProfile = .conditioned) -> EntropyConfiguration {
         EntropyConfiguration(
             hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: false, useWebcam: false,
-            autoDetectHardware: false)
+            useMicrophone: false, useTimingJitter: false, autoDetectHardware: false)
     }
 
     public static func mixed(devicePath: String, profile: HardwareProfile = .conditioned) -> EntropyConfiguration {
         EntropyConfiguration(
             hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: true, useWebcam: false,
-            autoDetectHardware: false)
+            useMicrophone: false, useTimingJitter: false, autoDetectHardware: false)
     }
+
+    private var hasSensorSource: Bool { useWebcam || useMicrophone || useTimingJitter }
 
     /// At least one *physical* source is selected. `/dev/random` alone never counts.
     public var isValid: Bool {
-        (hardware.map { !$0.devicePath.isEmpty } ?? false) || useWebcam || autoDetectHardware
+        (hardware.map { !$0.devicePath.isEmpty } ?? false) || hasSensorSource || autoDetectHardware
     }
 
     public var title: String {
@@ -385,16 +460,20 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
         // Only name a TRNG that is actually in use; call `resolved()` first
         // to fill in an auto-detected device.
         if let h = hardware { parts.append("TRNG (\((h.devicePath as NSString).lastPathComponent))") }
-        if useWebcam { parts.append("Webcam noise") }
+        if useWebcam { parts.append("Webcam") }
+        if useMicrophone { parts.append("Microphone") }
+        if useTimingJitter { parts.append("CPU jitter") }
         if useSystem { parts.append("/dev/random safety net") }
         return parts.isEmpty ? "None" : parts.joined(separator: " ⊕ ")
     }
 
-    /// Whether pads from this configuration can be information-theoretically secure.
-    public var isInformationTheoretic: Bool { hardware != nil || useWebcam }
+    /// Whether at least one physical source is configured (needed for
+    /// information-theoretic keys). Whether each one actually delivers enough
+    /// entropy is decided at run time, and too-weak sources are skipped.
+    public var isInformationTheoretic: Bool { hardware != nil || hasSensorSource }
 
-    /// True when the webcam is the only physical source (no hardware TRNG).
-    public var relyOnExperimental: Bool { hardware == nil && useWebcam }
+    /// True when there's no hardware TRNG and keys rely on the Mac's own sensors.
+    public var relyOnExperimental: Bool { hardware == nil && hasSensorSource }
 
     /// Builds the pipeline, resolving auto-detection first. Refuses unless at
     /// least one physical source is available: PadVault never makes keys from
@@ -405,51 +484,116 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
 
     /// `allowComputational` exists only for the test suite (internal access).
     func makeSource(allowComputational: Bool) throws -> EntropyPipeline {
+        let pinned = hardware != nil
         let config = resolved()
         guard config.isInformationTheoretic || allowComputational else {
             throw PadVaultError.computationalEntropyOnly(config.title)
         }
-        return try config.buildPipeline()
+        return try config.buildPipeline(hardwareRequired: pinned, allowComputational: allowComputational)
     }
 
-    private func buildPipeline() throws -> EntropyPipeline {
-        guard hardware != nil || useSystem || useWebcam else {
-            throw PadVaultError.invalidRequest("Select at least one entropy source.")
-        }
-        var outputs: [any EntropySource] = []
-        var monitors: [HealthTestedSource] = []
+    /// One physical source to try. `required` sources abort on failure; others are skipped.
+    struct Candidate {
+        let name: String
+        let required: Bool
+        let build: () throws -> EntropyPipeline
+    }
+
+    private func buildPipeline(hardwareRequired: Bool, allowComputational: Bool) throws -> EntropyPipeline {
+        var candidates: [Candidate] = []
         if let h = hardware {
-            switch h.profile {
-            case .conditioned:
-                let m = try HealthTestedSource(DeviceEntropySource(path: h.devicePath, isPhysical: true))
-                outputs.append(m)
-                monitors.append(m)
-            case .oneRNGRaw:
-                let p = try RawSourcePipeline.build(
-                    raw: OneRNGSource(path: h.devicePath), claimedEntropyPerByte: h.profile.claimedEntropyPerByte)
-                outputs.append(p)
-                monitors += p.monitors
-            case .rawSerial:
-                let p = try RawSourcePipeline.build(
-                    raw: DeviceEntropySource(path: h.devicePath, isPhysical: true),
-                    claimedEntropyPerByte: h.profile.claimedEntropyPerByte)
-                outputs.append(p)
-                monitors += p.monitors
-            }
+            candidates.append(
+                Candidate(name: "Hardware TRNG (\(h.devicePath))", required: hardwareRequired) {
+                    switch h.profile {
+                    case .conditioned:
+                        let m = try HealthTestedSource(DeviceEntropySource(path: h.devicePath, isPhysical: true))
+                        return EntropyPipeline(output: m, monitors: [m])
+                    case .oneRNGRaw:
+                        return try RawSourcePipeline.build(
+                            raw: OneRNGSource(path: h.devicePath), claimedEntropyPerByte: h.profile.claimedEntropyPerByte)
+                    case .rawSerial:
+                        return try RawSourcePipeline.build(
+                            raw: DeviceEntropySource(path: h.devicePath, isPhysical: true),
+                            claimedEntropyPerByte: h.profile.claimedEntropyPerByte)
+                    }
+                })
         }
-        if useWebcam {
-            let p = try RawSourcePipeline.build(
-                raw: WebcamEntropySource(), claimedEntropyPerByte: WebcamEntropySource.claimedEntropyPerByte)
-            outputs.append(p)
-            monitors += p.monitors
+        if hasSensorSource {
+            let webcam = useWebcam, microphone = useMicrophone, jitter = useTimingJitter
+            candidates.append(
+                Candidate(name: "Mac sensors", required: false) {
+                    try Self.pooledSensors(webcam: webcam, microphone: microphone, jitter: jitter)
+                })
         }
+        var safetyNet: [EntropyPipeline] = []
         if useSystem {
             let m = try HealthTestedSource(DeviceEntropySource(path: Self.systemDevicePath, isPhysical: false))
-            outputs.append(m)
-            monitors.append(m)
+            safetyNet.append(EntropyPipeline(output: m, monitors: [m]))
         }
-        let output: any EntropySource = outputs.count == 1 ? outputs[0] : XORMixSource(outputs)
-        return EntropyPipeline(output: output, monitors: monitors)
+        return try Self.assemble(candidates, safetyNet: safetyNet, allowComputational: allowComputational)
+    }
+
+    /// Builds each physical candidate, skipping optional ones that are
+    /// unavailable or too weak, and XORs everything that works. Fails only if
+    /// no physical source works (or a required one fails).
+    static func assemble(
+        _ candidates: [Candidate], safetyNet: [EntropyPipeline], allowComputational: Bool
+    ) throws -> EntropyPipeline {
+        var parts: [EntropyPipeline] = []
+        var skipped: [String] = []
+        for c in candidates {
+            do {
+                let p = try c.build()
+                parts.append(p)
+                skipped += p.skipped
+            } catch {
+                if c.required { throw error }
+                skipped.append("\(c.name) skipped: \(error.localizedDescription)")
+            }
+        }
+        guard !parts.isEmpty || allowComputational else {
+            throw PadVaultError.entropyFailure(
+                "no physical source produced usable entropy. "
+                    + (skipped.isEmpty ? "None is enabled." : skipped.joined(separator: " · ")))
+        }
+        parts += safetyNet
+        guard let first = parts.first else { throw PadVaultError.invalidRequest("Select at least one entropy source.") }
+        let output: any EntropySource = parts.count == 1 ? first : XORMixSource(parts)
+        return EntropyPipeline(output: output, monitors: parts.flatMap(\.monitors), skipped: skipped)
+    }
+
+    /// Measures each enabled sensor, skips the unavailable or too-weak ones,
+    /// and pools the rest into one extractor.
+    static func pooledSensors(webcam: Bool, microphone: Bool, jitter: Bool) throws -> EntropyPipeline {
+        var measured: [RawSourcePipeline.Measurement] = []
+        var skipped: [String] = []
+        func attempt(_ name: String, _ make: () throws -> RawSourcePipeline.Measurement) {
+            do { measured.append(try make()) } catch { skipped.append("\(name) skipped: \(error.localizedDescription)") }
+        }
+        if webcam {
+            attempt("Webcam") {
+                try RawSourcePipeline.measure(
+                    raw: WebcamEntropySource(), claimedEntropyPerByte: WebcamEntropySource.claimedEntropyPerByte,
+                    estimationBytes: WebcamEntropySource.estimationBytes)
+            }
+        }
+        if microphone {
+            attempt("Microphone") {
+                try RawSourcePipeline.measure(
+                    raw: MicrophoneEntropySource(), claimedEntropyPerByte: MicrophoneEntropySource.claimedEntropyPerByte)
+            }
+        }
+        if jitter {
+            attempt("CPU jitter") {
+                try RawSourcePipeline.measure(
+                    raw: TimingJitterSource(), claimedEntropyPerByte: TimingJitterSource.claimedEntropyPerByte)
+            }
+        }
+        guard !measured.isEmpty else {
+            throw PadVaultError.entropyFailure(skipped.joined(separator: " · "))
+        }
+        let pooled = try RawSourcePipeline.pool(measured)
+        return EntropyPipeline(output: pooled, monitors: pooled.monitors, skipped: skipped)
     }
 
     /// Candidate TRNG device nodes (`/dev/cu.*`, excluding Bluetooth/debug ports).
@@ -462,13 +606,18 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
             .map { "/dev/" + $0 }
     }
 
-    /// Draws `bytes` through the full pipeline and reports every health
-    /// monitor's latest statistics. Nothing drawn is kept.
-    public func selfTest(bytes: Int = 1 << 20) throws -> [EntropyReport] {
+    /// Builds the full pipeline, draws `bytes` of output, and reports every
+    /// health monitor's statistics plus any skipped sources. Nothing drawn is kept.
+    public func selfTest(bytes: Int = 128 * 1024) throws -> SelfTestResult {
         let pipeline = try makeSource()
         let buf = SecureBuffer(count: bytes)
         defer { buf.wipe() }
         try pipeline.fill(buf.buffer)
-        return pipeline.reports
+        return SelfTestResult(reports: pipeline.reports, skipped: pipeline.skipped)
     }
+}
+
+public struct SelfTestResult: Sendable {
+    public var reports: [EntropyReport]
+    public var skipped: [String]
 }

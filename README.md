@@ -89,27 +89,36 @@ There are **no** block ciphers, stream ciphers, hashes, KDFs or software PRNGs a
 
 ## Entropy: where the key comes from
 
-**By default, keys come from your webcam's sensor noise.** Most people don't own a hardware TRNG, but every Mac has a camera, and an image sensor is a genuine physical noise source (shot, thermal and read noise). A plugged-in **OneRNG or TrueRNG is auto-detected and added**. All enabled sources are XORed, so keys are at least as strong as the best one.
+**By default, keys come from your Mac's own physical noise**, so no special hardware is needed:
 
-| Source | Default | Information-theoretic? | Notes |
-|---|---|---|---|
-| **Webcam sensor noise** | **on** | Yes, if the entropy estimate holds | Frame-to-frame luma differences → min-entropy estimate (2× margin) → health tests → **Toeplitz extractor**. Frames are never stored. The camera light is on while keys are made. Point it at a dim blank wall. |
-| **Hardware TRNG** (OneRNG, TrueRNG, other) | auto-detected | Yes, if the device is honest | Stronger than the webcam. OneRNG runs in raw avalanche mode through PadVault's own extractor, with no hash anywhere. You can also pin a specific device. |
-| macOS `/dev/random` | on, as a **safety net only** | **No** | Never used on its own. XORed underneath, it can't weaken a key, but if a physical source's entropy were overestimated it keeps the key from being guessable. |
+| Source | Default | Notes |
+|---|---|---|
+| **Webcam sensor noise** | on | Frame-to-frame luma differences (shot, thermal, read noise). Frames are never stored. The camera light is on while keys are made. |
+| **Microphone noise floor** | on | Low bits of the audio converter's noise. Audio is never recorded. Quieter is better. |
+| **CPU timing jitter** | on | jitterentropy-style memory-walk timing. No permission needed. Credited very conservatively. |
+| **Hardware TRNG** (OneRNG, TrueRNG, other) | auto-detected | The strongest option, kept as its own XOR input. OneRNG runs raw through PadVault's extractor. |
+| macOS `/dev/random` | **safety net only** | Never used alone. XORed underneath; it can't weaken a key. |
+
+How the Mac sensors become key bytes:
+
+1. **Measure.** Each sensor's min-entropy is estimated from its *worst* 4 KB stretch (NIST SP 800-90B most-common-value), and only **half** is credited.
+2. **Skip what's weak.** A sensor that's unavailable, denied permission, or below 0.01 bits/byte is skipped, with a note saying why. Key generation fails only if no physical source works.
+3. **Pool.** The surviving sensors feed **one Toeplitz extractor**. Each block takes a slice from every sensor sized to its measured data rate, and their credited entropy adds up (they're physically independent). Weak sensors make blocks bigger (up to 64 KB), not invalid.
+4. **XOR** the pooled output with any hardware TRNG and the `/dev/random` safety net.
+
+Raw noise is never hashed. The extractor's guarantee (the Leftover Hash Lemma) is information-theoretic, *provided the entropy estimates are right*, and that's the honest weak point of consumer sensors. Hence the worst-window estimate, the 2× margin, continuous re-checking, and the safety net. **A hardware TRNG is still the strongest option.** Online randomness services are deliberately unsupported.
 
 > [!CAUTION]
-> **PadVault never makes keys from `/dev/random` alone.** On macOS, `/dev/random` and `/dev/urandom` are the same kernel CSPRNG: only *computationally* unpredictable, which is exactly what PadVault assumes might fail. With no physical source available (camera off or missing, no TRNG), key generation is refused. There is no override.
+> **PadVault never makes keys from `/dev/random` alone.** On macOS, `/dev/random` and `/dev/urandom` are the same kernel CSPRNG, only *computationally* unpredictable. With no physical source available, key generation is refused, and there is no override.
 
-Raw physical noise is never hashed. It goes through a Toeplitz-matrix randomness extractor, whose guarantee (the Leftover Hash Lemma) is information-theoretic, provided the min-entropy estimate is right. That estimate is the weak point of the webcam source: on-camera noise reduction removes some noise, and correlations are hard to measure. PadVault credits only half of what it measures and checks it continuously. **If you need the strongest keys, use a hardware TRNG.** Online randomness services are deliberately unsupported: the remote side sees your key, and transport is TLS.
-
-See [docs/ENTROPY.md](docs/ENTROPY.md) for the pipeline, device notes, throughput, and what the health tests can and can't tell you.
+**Speed:** generation is limited by how much real noise your Mac produces. Measured on an Apple-silicon MacBook Air, CPU jitter alone gives ~16 KB/s. Camera and microphone add to that, and the progress bar shows the live rate and ETA. Hence the 16 MB default capacity for empty vaults. See [docs/ENTROPY.md](docs/ENTROPY.md).
 
 ## Requirements
 
 - macOS 14 Sonoma or later (developed on macOS 27).
 - Swift 6 toolchain: Xcode 16+ or the Command Line Tools.
 - Enough free RAM for the unlocked vault plus workspace. RAM-disk pages are only allocated as they're used.
-- A built-in or USB camera (the default entropy source), or a USB hardware TRNG.
+- Nothing extra for entropy: the built-in camera, microphone and CPU are used (each optional). A USB hardware TRNG is better.
 - Separate removable media for keys.
 
 ## Build and run
@@ -135,7 +144,9 @@ Sources/PadVaultCore/      engine: no third-party dependencies (system framework
   KeyMaterial.swift          key/share readers, key generator
   Entropy.swift              sources (/dev/random, serial TRNG, OneRNG), XOR mix, raw pipeline, config
   ToeplitzExtractor.swift    information-theoretic randomness extractor
-  WebcamEntropySource.swift  camera sensor-noise source (the default)
+  WebcamEntropySource.swift  camera sensor-noise source
+  SensorEntropySources.swift microphone noise floor, CPU timing jitter
+  TRNGDetector.swift         USB hardware-TRNG auto-detection
   HealthTests.swift          SP 800-90B RCT/APT, χ², monobit
   KeyLedger.swift            append-only used-key log
   RAMDiskManager.swift       RAM-backed APFS volumes, hardening, scrub + eject
@@ -151,7 +162,7 @@ docs/                      threat model, file format, entropy, operations
 
 | Brief | PadVault | Why |
 |---|---|---|
-| "`/dev/random` (hardware entropy)" | **Webcam sensor noise by default**, auto-detected hardware TRNGs, and `/dev/random` only as an XOR safety net (never alone) | On macOS `/dev/random` is a CSPRNG and isn't information-theoretic. Raw sources use a Toeplitz extractor, never a hash. |
+| "`/dev/random` (hardware entropy)" | **Pooled Mac sensors by default** (webcam, microphone, CPU jitter), auto-detected hardware TRNGs, and `/dev/random` only as an XOR safety net (never alone) | On macOS `/dev/random` is a CSPRNG and isn't information-theoretic. Raw sources use a Toeplitz extractor, never a hash. |
 | Track "used key hashes" | Track **random key IDs** | Under the threat model a hash of the key leaks up to 256 bits of the pad. |
 | No integrity mentioned | **Wegman–Carter one-time MAC** (ciphertext + plaintext tags) | OTP is malleable. Without authentication, tampered vaults would be extracted. |
 | Vault size = data size | **Fixed-capacity padding** | OTP reveals message length. Padding limits that to the chosen capacity. |

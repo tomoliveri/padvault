@@ -4,7 +4,15 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- **Microphone noise-floor** and **CPU timing-jitter** entropy sources, both on by default.
+- **Pooled extraction:** the Mac's sensors feed one Toeplitz extractor with throughput-proportional slices, so speeds add instead of the slowest source setting the pace.
+- **Adaptive extractor block size** (1–64 KB): weak-but-real sources are used down to 0.01 bits/byte (previously 0.25).
+- Worst-window min-entropy estimation for drifting sources.
+- Best-effort sources: unavailable or too-weak sensors are skipped with a reported reason.
+
 ### Changed
+- Default empty-vault capacity lowered to 16 MB, since key generation is entropy-limited.
 - **The webcam is now the default entropy source**, since most users have no hardware TRNG. Hardware TRNGs are still auto-detected and added, and can be pinned.
 - **`/dev/random` is never used on its own.** It's only XORed underneath a physical source as a safety net. A configuration without a physical source is invalid, and key generation is refused with no override (the "use /dev/random anyway" prompt is gone).
 - Saved entropy settings from earlier versions are reset to the new default.

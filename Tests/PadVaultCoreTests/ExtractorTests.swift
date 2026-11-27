@@ -28,7 +28,7 @@ final class StuckishSource: EntropySource {
     func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
         for j in 0..<buffer.count {
             i += 1
-            buffer[j] = i % 97 == 0 ? UInt8(truncatingIfNeeded: i) : 0x10
+            buffer[j] = i % 997 == 0 ? UInt8(truncatingIfNeeded: i) : 0x10
         }
     }
 }
@@ -130,7 +130,10 @@ struct ExtractorTests {
         #expect(try JSONDecoder().decode(EntropyConfiguration.self, from: data) == c)
         #expect(c.isInformationTheoretic && c.isValid)
         #expect(!EntropyConfiguration.testingSystemOnly.isInformationTheoretic)
-        #expect(!EntropyConfiguration(useSystem: true, useWebcam: false, autoDetectHardware: false).isValid)
+        #expect(
+            !EntropyConfiguration(
+                useSystem: true, useWebcam: false, useMicrophone: false, useTimingJitter: false, autoDetectHardware: false
+            ).isValid)
         #expect(EntropyConfiguration(useSystem: true, useWebcam: true).relyOnExperimental)
     }
 
@@ -172,5 +175,113 @@ struct ExtractorTests {
         var out = [UInt8](repeating: 0, count: 4096)
         try out.withUnsafeMutableBytes { try pipeline.fill($0) }
         #expect(pipeline.reports.allSatisfy { $0.passed })
+    }
+
+    @Test("Block size grows as per-byte entropy shrinks (floor 0.01 bits/byte)")
+    func adaptiveBlocks() {
+        #expect(ToeplitzExtractor.blockBytes(entropyPerByte: 2) == 1024)
+        #expect(ToeplitzExtractor.blockBytes(entropyPerByte: 0.5) == 1280)
+        #expect(ToeplitzExtractor.blockBytes(entropyPerByte: 0.01) == 64000)
+        #expect(ToeplitzExtractor.blockBytes(entropyPerByte: 0.001) == ToeplitzExtractor.maxBlockBytes)
+        // At the floor, a 64 000-byte block still yields 512 bits after the 2 × 64-bit loss.
+        #expect(ToeplitzExtractor.outputBytes(inputBytes: 64000, entropyPerByte: 0.01) == 64)
+    }
+
+    @Test("A very weak source (≈ 0.05 bits/byte) still extracts to unbiased output via big blocks")
+    func weakSourceExtraction() throws {
+        let weak = try WeakSource()
+        var counts = [Int](repeating: 0, count: 256)
+        var sample = [UInt8](repeating: 0, count: 1 << 17)
+        try sample.withUnsafeMutableBytes { try weak.fill($0) }
+        for b in sample { counts[Int(b)] += 1 }
+        let estimate = HealthTests.mostCommonValueEstimate(counts)
+        #expect((0.02...0.08).contains(estimate), "estimate \(estimate)")
+        let h = estimate / 2
+        let block = ToeplitzExtractor.blockBytes(entropyPerByte: h)
+        #expect(block > 1024)
+        let out = ToeplitzExtractor.outputBytes(inputBytes: block, entropyPerByte: h)
+        let seed = try randomBytes(ToeplitzExtractor.seedBytes(inputBytes: block, outputBytes: out))
+        let extracted = try ExtractedSource(weak, entropyPerByte: h, seed: seed, blockBytes: block)
+        var bytes = [UInt8](repeating: 0, count: 1024)
+        try bytes.withUnsafeMutableBytes { try extracted.fill($0) }
+        let ones = bytes.reduce(0) { $0 + $1.nonzeroBitCount }
+        #expect(abs(HealthTests.monobitZ(ones: ones, bits: 8192)) < HealthTests.zLimit)
+    }
+
+    @Test("CPU timing jitter produces varying samples")
+    func timingJitter() throws {
+        let jitter = TimingJitterSource()
+        var b = [UInt8](repeating: 0, count: 1 << 14)
+        try b.withUnsafeMutableBytes { try jitter.fill($0) }
+        #expect(Set(b).count >= 2)
+        #expect(jitter.isPhysical)
+    }
+
+    @Test("Pool slices follow throughput, and the credited entropy covers the output")
+    func poolSlices() {
+        // A fast weak source and a slow strong one.
+        let sizes = PooledExtractedSource.slices(for: [(0.02, 20_000_000), (2.0, 40_000)])
+        #expect(sizes.allSatisfy { $0 % 8 == 0 && $0 >= 8 })
+        #expect(sizes[0] > sizes[1] * 100, "fast source gets the bigger slice: \(sizes)")
+        let credited = Double(sizes[0]) * 0.02 + Double(sizes[1]) * 2.0
+        #expect(credited >= 1024 + 128)
+        #expect(sizes.reduce(0, +) <= ToeplitzExtractor.maxBlockBytes)
+    }
+
+    @Test("Pooling two weak independent sources extracts unbiased output")
+    func pooledExtraction() throws {
+        let pooled = try PooledExtractedSource([(try WeakSource(), 0.02, 1_000_000), (try BiasedSource(), 1.5, 50_000)])
+        #expect(pooled.outputBytes >= 8)
+        var bytes = [UInt8](repeating: 0, count: 1024)
+        try bytes.withUnsafeMutableBytes { try pooled.fill($0) }
+        let ones = bytes.reduce(0) { $0 + $1.nonzeroBitCount }
+        #expect(abs(HealthTests.monobitZ(ones: ones, bits: 8192)) < HealthTests.zLimit)
+    }
+
+    @Test("Best-effort pooling: weak optional sources are skipped, required ones are fatal")
+    func assembly() throws {
+        func working(_ name: String) -> EntropyConfiguration.Candidate {
+            EntropyConfiguration.Candidate(name: name, required: false) {
+                let m = try HealthTestedSource(DeviceEntropySource(path: "/dev/random", isPhysical: true))
+                return EntropyPipeline(output: m, monitors: [m])
+            }
+        }
+        func failing(_ name: String, required: Bool = false) -> EntropyConfiguration.Candidate {
+            EntropyConfiguration.Candidate(name: name, required: required) {
+                throw PadVaultError.entropyFailure("too little entropy")
+            }
+        }
+        let pooled = try EntropyConfiguration.assemble(
+            [failing("Webcam"), working("Microphone"), working("CPU jitter")], safetyNet: [], allowComputational: false)
+        #expect(pooled.skipped.count == 1 && pooled.skipped[0].hasPrefix("Webcam skipped"))
+        #expect(pooled.monitors.count == 2)
+        var out = [UInt8](repeating: 0, count: 64)
+        try out.withUnsafeMutableBytes { try pooled.fill($0) }
+
+        #expect(throws: PadVaultError.self) {
+            _ = try EntropyConfiguration.assemble(
+                [failing("Pinned TRNG", required: true), working("Microphone")], safetyNet: [], allowComputational: false)
+        }
+        #expect(throws: PadVaultError.self) {
+            _ = try EntropyConfiguration.assemble(
+                [failing("Webcam"), failing("Microphone")], safetyNet: [], allowComputational: false)
+        }
+    }
+}
+
+/// ≈ 0.05 bits/byte: one random byte in 32, zeros otherwise.
+final class WeakSource: EntropySource {
+    let name = "weak"
+    let isPhysical = true
+    private let random: DeviceEntropySource
+    private var position = 0
+    init() throws { random = try DeviceEntropySource(path: "/dev/random", isPhysical: false) }
+    func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
+        var r = [UInt8](repeating: 0, count: buffer.count)
+        try r.withUnsafeMutableBytes { try random.fill($0) }
+        for i in 0..<buffer.count {
+            position += 1
+            buffer[i] = position % 32 == 0 ? r[i] : 0
+        }
     }
 }

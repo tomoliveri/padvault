@@ -51,9 +51,9 @@ final class AppState {
 
     @ObservationIgnored let service: VaultService
     @ObservationIgnored private var task: Task<Void, Never>?
-    // v3: webcam is the default physical source; /dev/random is only a safety net.
+    // v4: webcam + microphone + CPU jitter (+ TRNG) pooled; /dev/random only a safety net.
     // Older saved settings are ignored so every install starts from the default.
-    @ObservationIgnored private let defaultsKey = "entropyConfiguration.v3"
+    @ObservationIgnored private let defaultsKey = "entropyConfiguration.v4"
 
     init() {
         do {

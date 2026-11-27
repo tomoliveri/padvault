@@ -19,7 +19,7 @@ struct CreateVaultView: View {
     @ViewState private var mode = SourceMode.folder
     @ViewState private var sourceFolder: URL?
     @ViewState private var autoCapacity = true
-    @ViewState private var capacityValue = 256.0
+    @ViewState private var capacityValue = 16.0
     @ViewState private var unit = Unit.mb
     @ViewState private var vaultURL: URL?
     @ViewState private var keyURL: URL?
@@ -185,7 +185,7 @@ struct EntropySummary: View {
             )
         } else if resolved.relyOnExperimental {
             Text(
-                "Keys come from webcam sensor noise (⊕ /dev/random safety net). The camera light will come on. Point it at a dim blank wall, not with the lens covered."
+                "Keys come from your Mac's own physical noise: webcam, microphone and CPU jitter, pooled, over a /dev/random safety net. The camera light and microphone indicator come on while the key is generated. Sources that are too weak are skipped and listed in the result."
             )
             .font(.caption).foregroundStyle(.secondary)
         } else if state.entropy.hardware == nil, let h = resolved.hardware {

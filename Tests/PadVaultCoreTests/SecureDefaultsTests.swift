@@ -8,14 +8,17 @@ struct SecureDefaultsTests {
     @Test("The default is webcam noise ⊕ auto-detected TRNG ⊕ /dev/random safety net")
     func defaults() {
         let rec = EntropyConfiguration.recommended
-        #expect(rec.useWebcam && rec.autoDetectHardware && rec.useSystem && rec.hardware == nil)
+        #expect(rec.useWebcam && rec.useMicrophone && rec.useTimingJitter && rec.autoDetectHardware)
+        #expect(rec.useSystem && rec.hardware == nil)
         #expect(rec.isValid)
-        #expect(rec.resolved(detected: []).isInformationTheoretic, "webcam alone is a physical source")
+        let resolved = rec.resolved(detected: [])
+        #expect(resolved.isInformationTheoretic)
     }
 
     @Test("/dev/random alone is never a valid configuration")
     func systemAloneInvalid() {
-        let systemOnly = EntropyConfiguration(useSystem: true, useWebcam: false, autoDetectHardware: false)
+        let systemOnly = EntropyConfiguration(
+            useSystem: true, useWebcam: false, useMicrophone: false, useTimingJitter: false, autoDetectHardware: false)
         #expect(!systemOnly.isValid)
         #expect(!systemOnly.isInformationTheoretic)
         #expect(throws: PadVaultError.computationalEntropyOnly("/dev/random safety net")) {

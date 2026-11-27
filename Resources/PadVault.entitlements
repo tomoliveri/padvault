@@ -5,11 +5,13 @@
   open /dev/random and USB serial TRNG devices, and write keys to arbitrary
   removable volumes. It ships with the Hardened Runtime and needs no
   runtime exceptions. Distribute via Developer ID + notarization.
-  Camera: only for the optional, experimental webcam entropy source.
+  Camera / microphone: only as physical entropy sources for new keys.
 -->
 <plist version="1.0">
 <dict>
 	<key>com.apple.security.device.camera</key>
+	<true/>
+	<key>com.apple.security.device.audio-input</key>
 	<true/>
 </dict>
 </plist>

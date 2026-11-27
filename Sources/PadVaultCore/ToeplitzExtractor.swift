@@ -36,6 +36,21 @@ public struct ToeplitzExtractor: Sendable {
         return max(0, (k - 2 * securityBits) / 64 * 8)  // whole 64-bit words
     }
 
+    /// Smallest input block (multiple of 8, between 1 KiB and 64 KiB) that
+    /// yields at least `targetOutputBits` at the given entropy rate. Weak but
+    /// real sources get bigger blocks: they cost more raw bytes and CPU per
+    /// output byte, but the guarantee is unchanged.
+    public static func blockBytes(
+        entropyPerByte h: Double, targetOutputBits: Int = 512,
+        securityBits: Int = defaultSecurityBits
+    ) -> Int {
+        guard h > 0 else { return maxBlockBytes }
+        let needed = Int((Double(2 * securityBits + targetOutputBits) / h).rounded(.up))
+        return min(maxBlockBytes, max(1024, (needed + 7) / 8 * 8))
+    }
+
+    public static let maxBlockBytes = 64 * 1024
+
     /// Seed bytes needed: n + m − 1 bits, plus one spare word.
     public static func seedBytes(inputBytes: Int, outputBytes: Int) -> Int {
         ((inputBytes + outputBytes) * 8 + 63) / 64 * 8 + 8
@@ -115,7 +130,6 @@ public struct ToeplitzExtractor: Sendable {
 
 /// Turns a raw (biased, partially predictable) source into near-uniform bytes.
 public final class ExtractedSource: EntropySource {
-    public static let blockBytes = 1024
 
     private let inner: any EntropySource
     private let extractor: ToeplitzExtractor
@@ -131,8 +145,9 @@ public final class ExtractedSource: EntropySource {
     /// `seed` must come from a source independent of `inner`.
     public init(
         _ inner: any EntropySource, entropyPerByte: Double, seed: [UInt8],
-        blockBytes: Int = ExtractedSource.blockBytes
+        blockBytes: Int? = nil
     ) throws {
+        let blockBytes = blockBytes ?? ToeplitzExtractor.blockBytes(entropyPerByte: entropyPerByte)
         self.inner = inner
         self.entropyPerByte = entropyPerByte
         let out = ToeplitzExtractor.outputBytes(inputBytes: blockBytes, entropyPerByte: entropyPerByte)
@@ -147,6 +162,77 @@ public final class ExtractedSource: EntropySource {
         while done < buffer.count {
             if position == available {
                 try inner.fill(inBuf.buffer)
+                extractor.extract(inBuf.base, into: outBuf.base)
+                inBuf.wipe()
+                available = extractor.outputBytes
+                position = 0
+            }
+            let n = min(available - position, buffer.count - done)
+            (base + done).copyMemory(from: outBuf.base + position, byteCount: n)
+            position += n
+            done += n
+        }
+        outBuf.wipe(position)
+    }
+}
+
+/// One Toeplitz extractor fed by several independent raw sources. Every input
+/// block is the concatenation of a fixed-size slice from each source; slice
+/// sizes follow measured throughput, so fast sources do most of the work and a
+/// slow one never stalls the rest. For independent sources the min-entropy of
+/// the concatenation is the sum of the slices' credited min-entropy.
+public final class PooledExtractedSource: EntropySource {
+    public static let targetOutputBits = 1024
+
+    private let inputs: [any EntropySource]
+    public let sliceBytes: [Int]
+    private let extractor: ToeplitzExtractor
+    private let inBuf: SecureBuffer
+    private let outBuf: SecureBuffer
+    private var available = 0
+    private var position = 0
+
+    public var name: String { "pooled sensors" }
+    public var isPhysical: Bool { inputs.contains { $0.isPhysical } }
+    public var blockBytes: Int { sliceBytes.reduce(0, +) }
+    public var outputBytes: Int { extractor.outputBytes }
+
+    /// Slice sizes (multiples of 8, ≥ 8) for one block from (entropy/byte, bytes/s) pairs.
+    public static func slices(for sources: [(entropyPerByte: Double, bytesPerSecond: Double)]) -> [Int] {
+        let needBits = Double(2 * ToeplitzExtractor.defaultSecurityBits + targetOutputBits)
+        let bitRate = sources.reduce(0.0) { $0 + $1.entropyPerByte * max($1.bytesPerSecond, 1) }
+        let seconds = needBits / max(bitRate, 1e-9)
+        var sizes = sources.map { max(8, Int((max($0.bytesPerSecond, 1) * seconds / 8).rounded(.up)) * 8) }
+        let total = sizes.reduce(0, +)
+        if total > ToeplitzExtractor.maxBlockBytes {
+            let scale = Double(ToeplitzExtractor.maxBlockBytes) / Double(total)
+            sizes = sizes.map { max(8, Int((Double($0) * scale / 8).rounded(.down)) * 8) }
+        }
+        return sizes
+    }
+
+    public init(_ sources: [(source: any EntropySource, entropyPerByte: Double, bytesPerSecond: Double)]) throws {
+        inputs = sources.map(\.source)
+        sliceBytes = Self.slices(for: sources.map { ($0.entropyPerByte, $0.bytesPerSecond) })
+        let credited = zip(sliceBytes, sources).reduce(0.0) { $0 + Double($1.0) * $1.1.entropyPerByte }
+        let block = sliceBytes.reduce(0, +)
+        let out = max(0, (Int(credited.rounded(.down)) - 2 * ToeplitzExtractor.defaultSecurityBits) / 64 * 8)
+        let seed = try RawSourcePipeline.systemBytes(ToeplitzExtractor.seedBytes(inputBytes: block, outputBytes: out))
+        extractor = try ToeplitzExtractor(inputBytes: block, outputBytes: out, seed: seed)
+        inBuf = SecureBuffer(count: block)
+        outBuf = SecureBuffer(count: out)
+    }
+
+    public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
+        guard let base = buffer.baseAddress else { return }
+        var done = 0
+        while done < buffer.count {
+            if position == available {
+                var offset = 0
+                for (source, size) in zip(inputs, sliceBytes) {
+                    try source.fill(UnsafeMutableRawBufferPointer(start: inBuf.base + offset, count: size))
+                    offset += size
+                }
                 extractor.extract(inBuf.base, into: outBuf.base)
                 inBuf.wipe()
                 available = extractor.outputBytes

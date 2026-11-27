@@ -2,23 +2,49 @@
 
 A One-Time Pad is exactly as secure as its key is random. This is the weakest and most important link.
 
-PadVault combines several sources. **Every enabled source is XORed together**, so the result is at least as unpredictable as the best one.
+PadVault combines several sources:
 
-| Source | Default | Physical? | Path to the pad |
-|---|---|---|---|
-| Webcam sensor noise | **on** | yes | entropy estimate → health tests → **Toeplitz extractor** → health tests → XOR |
-| USB TRNG, raw (OneRNG or other) | auto-detected | yes | entropy estimate → health tests → **Toeplitz extractor** → health tests → XOR |
-| USB TRNG, conditioned output | auto-detected | yes | health tests (H = 8) → XOR |
-| macOS `/dev/random` | on, safety net only | **no** (CSPRNG) | health tests (H = 8) → XOR, **never alone** |
+| Source | Default | Path to the pad |
+|---|---|---|
+| Webcam sensor noise | on | estimate → health tests → ┐ |
+| Microphone noise floor | on | estimate → health tests → ├ **one pooled Toeplitz extractor** → health tests → XOR |
+| CPU timing jitter | on | estimate → health tests → ┘ |
+| USB TRNG, raw (OneRNG or other) | auto-detected | estimate → health tests → Toeplitz extractor → health tests → XOR |
+| USB TRNG, conditioned | auto-detected | health tests (H = 8) → XOR |
+| macOS `/dev/random` | safety net only | health tests (H = 8) → XOR, **never alone** |
 
-Pads are information-theoretically secure only if at least one *physical* source is enabled and its entropy is correctly estimated. No hash function appears anywhere in this chain.
+No hash function appears anywhere in this chain.
 
 ## Defaults and rules
 
-- **The webcam is the default physical source.** Most users have no hardware TRNG, but every Mac has a camera.
-- **Hardware TRNGs are auto-detected** by USB vendor/product ID and added: OneRNG `1d50:6086` (raw mode + extractor), TrueRNG `04d8:f5fe` and TrueRNGpro `16d0:0aa0` (conditioned). A device you pin manually always wins over auto-detection.
-- **`/dev/random` is never used alone.** It's XORed underneath the physical sources as a safety net. That can't weaken a key, but if the webcam's entropy were ever overestimated (or its firmware misbehaved), keys stay as hard to guess as the kernel CSPRNG instead of becoming weak. A configuration with no physical source is invalid, and key generation is refused in the engine (`computationalEntropyOnly`), with **no override**. The only bypass is internal to the test suite, because CI has no camera.
-- *Entropy & Ledger → Restore Secure Defaults* returns to this configuration. Settings saved by earlier versions are reset on upgrade.
+- **The Mac's own sensors are the default**, because most users have no hardware TRNG. Each one is optional and **best effort**: if it's missing, denied permission, or too weak, it's skipped and the reason is reported (in the self-test and in the create/re-key result). Key generation fails only if *no* physical source works.
+- **Hardware TRNGs are auto-detected** by USB vendor/product ID: OneRNG `1d50:6086` (raw mode + extractor), TrueRNG `04d8:f5fe` and TrueRNGpro `16d0:0aa0` (conditioned). A pinned device always wins over auto-detection, and a pinned device that fails is fatal.
+- **`/dev/random` is never used alone.** It's XORed underneath as a safety net, which can't weaken a key. A configuration with no physical source is invalid and refused in the engine (`computationalEntropyOnly`), with **no override**. The only bypass is internal to the test suite, because CI has no camera.
+
+## Pooling the sensors
+
+XORing several sources needs each one to supply the *whole* key, so the slowest sensor would set the pace. Instead, the Mac's sensors feed **one** extractor:
+
+- Each source's raw throughput is measured live for 0.5 s after start-up.
+- Every extractor block is the concatenation of one slice per source. Slice sizes are proportional to throughput and chosen so the block carries ≥ 1152 credited bits, up to 64 KB.
+- For independent sources the min-entropy of the concatenation is the **sum** of the slices' credited min-entropy, so output = credited − 128 bits per block.
+- Trade-off: XOR is secure if *any* one input is good; pooling needs the *sum* of the estimates to be right. That's why estimates are conservative and `/dev/random` stays XORed underneath. A hardware TRNG stays a separate XOR input, so it never depends on the sensors' estimates.
+
+## Entropy estimation (all raw sources)
+
+- 128 KB sample (1 MB for the camera). The credited value comes from the **worst** 4 KB window's most-common-value estimate (or the whole sample's, if lower). Drifting sources like CPU jitter are credited by their worst stretch.
+- Credited = min(cap, ½ × estimate). Caps are 1 bit/byte for the camera, 2 for the microphone and raw TRNGs, and 0.5 for CPU jitter.
+- The floor is **0.01 bits/byte**. Below that a source is skipped. Weak sources aren't rejected above the floor, because the extractor's block size grows (to 64 KB) instead.
+- Health tests on the raw stream are tuned to the credited rate, and each 1 MiB window's estimate must stay at or above it.
+
+## Measured on this project's development Mac (Apple silicon, release build)
+
+| | |
+|---|---|
+| Extractor speed | 11 MB/s at 2 bits/byte credited · 1.7 MB/s at 0.1 · 165 KB/s at 0.01 (needing ~165 MB/s raw) |
+| CPU jitter alone | worst-window ≈ 0.54 bits/byte measured, 0.16 credited → **~16 KB/s** of extracted key, passing all full-entropy tests |
+
+The camera at ~27 MB/s raw contributes roughly 25–150 KB/s depending on how much noise survives its processing. The microphone contributes a few KB/s.
 
 ## Why not an online randomness service?
 
@@ -54,7 +80,7 @@ It then discards the first 4 KiB, measures the raw stream's min-entropy, and run
 
 Throughput is limited by the device. Expect roughly 10–50 KB/s of *extracted* output from a OneRNG, so a 100 MiB key takes about an hour or more.
 
-### Webcam sensor noise (default)
+### Webcam sensor noise
 
 Each sample is the per-pixel temporal difference of the camera's luma plane between consecutive frames, `(Yₜ − Yₜ₋₁) mod 256`. That cancels the static scene and leaves mostly shot, thermal and read noise. Frames are never stored. Only the difference bytes enter a page-locked ring buffer, and they are wiped as they're consumed. The camera light is on while keys are generated.
 

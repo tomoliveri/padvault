@@ -137,6 +137,7 @@ public final class VaultService: @unchecked Sendable {
 
         var notes = notesFor(entropy: entropyConfig, vault: req.vaultURL, keys: req.keyDestination.files)
         let entropy = try entropyConfig.makeSource(allowComputational: allowComputationalEntropyForTesting)
+        notes += entropy.skipped
         let engine = OTPEngine(ledger: ledger)
         var keyCreated = false
         do {
@@ -273,6 +274,7 @@ public final class VaultService: @unchecked Sendable {
         var notes = notesFor(entropy: entropyConfig, vault: s.vaultURL, keys: req.destination.files)
         let engine = OTPEngine(ledger: ledger)
         let entropy = try entropyConfig.makeSource(allowComputational: allowComputationalEntropyForTesting)
+        notes += entropy.skipped
         let newKeyID: KeyID
         do {
             newKeyID = try KeyGenerator.generate(

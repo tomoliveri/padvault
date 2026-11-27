@@ -43,6 +43,24 @@ public enum HealthTests {
     public static let repetitionCutoff = repetitionCutoff(entropyPerByte: 8)
     public static let adaptiveProportionCutoff = adaptiveProportionCutoff(entropyPerByte: 8)
 
+    /// The most conservative of the whole-sample MCV estimate and the estimate
+    /// for every `window`-byte stretch. Sources whose behaviour drifts (bursts,
+    /// warm-up, frequency scaling) are credited by their worst stretch.
+    public static func windowedMinEntropyEstimate(_ bytes: UnsafeRawBufferPointer, window: Int = 4096) -> Double {
+        var total = [Int](repeating: 0, count: 256)
+        var worst = Double.infinity
+        var start = 0
+        while start < bytes.count {
+            let end = min(bytes.count, start + window)
+            var counts = [Int](repeating: 0, count: 256)
+            for i in start..<end { counts[Int(bytes[i])] += 1 }
+            for v in 0..<256 { total[v] += counts[v] }
+            if end - start == window { worst = min(worst, mostCommonValueEstimate(counts)) }
+            start = end
+        }
+        return min(worst, mostCommonValueEstimate(total))
+    }
+
     /// NIST SP 800-90B §6.3.1 most-common-value min-entropy estimate, in bits
     /// per byte, using the 99% upper confidence bound on the top frequency.
     /// It only sees bias, not correlation — callers apply a safety factor.
