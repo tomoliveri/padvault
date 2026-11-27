@@ -2,7 +2,7 @@
 
 **One-Time Pad vaults for macOS, built as insurance against an unlikely worst case: that the hardness assumptions behind modern cryptography fail.**
 
-[![CI](https://github.com/OWNER/padvault/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/padvault/actions/workflows/ci.yml)
+[![CI](https://github.com/tomoliveri/padvault/actions/workflows/ci.yml/badge.svg)](https://github.com/tomoliveri/padvault/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey)
 ![Swift](https://img.shields.io/badge/Swift-6-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
