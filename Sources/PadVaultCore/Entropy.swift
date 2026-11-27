@@ -382,11 +382,9 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
 
     public var title: String {
         var parts: [String] = []
-        if let h = hardware {
-            parts.append("TRNG (\((h.devicePath as NSString).lastPathComponent))")
-        } else if autoDetectHardware {
-            parts.append("auto-detected TRNG")
-        }
+        // Only name a TRNG that is actually in use; call `resolved()` first
+        // to fill in an auto-detected device.
+        if let h = hardware { parts.append("TRNG (\((h.devicePath as NSString).lastPathComponent))") }
         if useWebcam { parts.append("Webcam noise") }
         if useSystem { parts.append("/dev/random safety net") }
         return parts.isEmpty ? "None" : parts.joined(separator: " ⊕ ")
