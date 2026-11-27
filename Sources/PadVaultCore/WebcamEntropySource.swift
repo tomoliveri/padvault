@@ -4,7 +4,7 @@ import CoreVideo
 import Darwin
 public import Foundation
 
-/// **Experimental.** Raw image-sensor noise from the default camera.
+/// Raw image-sensor noise from the default camera: PadVault's default physical source.
 ///
 /// Each sample is the per-pixel *temporal difference* of the luma plane
 /// between consecutive frames, `(Y_t − Y_{t−1}) mod 256`. That cancels the

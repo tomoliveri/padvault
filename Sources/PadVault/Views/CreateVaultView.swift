@@ -181,11 +181,13 @@ struct EntropySummary: View {
         if !resolved.isInformationTheoretic {
             WarningText(
                 text:
-                    "No physical entropy source detected. PadVault will ask before making keys from macOS /dev/random alone (a kernel CSPRNG, only computationally secure). Connect a hardware TRNG such as a OneRNG for information-theoretic keys."
+                    "No physical entropy source: turn on the webcam source or connect a hardware TRNG. PadVault never makes keys from /dev/random alone."
             )
         } else if resolved.relyOnExperimental {
-            WarningText(
-                text: "The only physical entropy source is the experimental webcam source. Prefer adding a hardware TRNG.")
+            Text(
+                "Keys come from webcam sensor noise (⊕ /dev/random safety net). The camera light will come on. Point it at a dim blank wall, not with the lens covered."
+            )
+            .font(.caption).foregroundStyle(.secondary)
         } else if state.entropy.hardware == nil, let h = resolved.hardware {
             Label(
                 "Using auto-detected \(h.profile == .oneRNGRaw ? "OneRNG (raw → extractor)" : "TRNG") at \(h.devicePath)",

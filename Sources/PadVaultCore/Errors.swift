@@ -53,7 +53,7 @@ public enum PadVaultError: Error, LocalizedError, Equatable, Sendable {
             return why
         case let .computationalEntropyOnly(sources):
             return
-                "No physical entropy source is available (using: \(sources)). Keys would be only computationally secure, which is the very assumption PadVault exists to avoid. Connect a hardware TRNG, or explicitly allow computational-only keys."
+                "No physical entropy source is available (selected: \(sources)). PadVault never makes keys from /dev/random alone, because it is only computationally secure. Enable the webcam source or connect a hardware TRNG."
         }
     }
 }

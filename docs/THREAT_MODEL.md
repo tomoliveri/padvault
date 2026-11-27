@@ -33,11 +33,11 @@ Be honest with yourself about these. Most are inherent to any software running o
 
 ### Entropy
 
-- **`/dev/random` on macOS is a CSPRNG.** If P = NP, its output may be predictable from its internal state or seed. Only keys from a **physical TRNG** (alone or XOR-mixed) can be information-theoretically secure.
+- **`/dev/random` on macOS is a CSPRNG.** If P = NP, its output may be predictable from its internal state or seed. PadVault therefore never uses it alone, only as an XOR safety net beneath a physical source (webcam by default, or a hardware TRNG).
 - **A malicious or broken TRNG** can produce predictable bytes that pass every statistical test. The health tests catch gross failures (stuck, disconnected, biased, looping), **not** a clever backdoor. XOR mixing with `/dev/random` limits the damage to CSPRNG-strength.
 - **Statistical tests cannot prove randomness.** See [ENTROPY.md](ENTROPY.md).
 - **Raw sources depend on the min-entropy estimate.** The Toeplitz extractor's guarantee holds only if each raw block really has the entropy credited to it. PadVault caps the credit, halves the measured estimate, and checks it continuously, but an estimator can't see every correlation. Extracted keys are *statistically* close to uniform (B·2⁻⁶⁴ for B blocks), not perfectly uniform.
-- **The webcam source is experimental.** On-camera noise reduction and firmware behaviour are outside PadVault's control. Treat it as an additional XOR input.
+- **The webcam (the default source) is the weakest physical source.** On-camera noise reduction and firmware behaviour are outside PadVault's control, and its min-entropy is hard to estimate. If the estimate is too optimistic, the `/dev/random` safety net is all that stands between you and a weak key, and that net is only computationally secure. A hardware TRNG avoids this.
 
 ### While a vault is unlocked
 

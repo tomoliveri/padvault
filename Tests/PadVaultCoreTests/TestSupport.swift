@@ -24,7 +24,7 @@ func randomBytes(_ n: Int) throws -> [UInt8] {
 }
 
 func systemEntropy() throws -> any EntropySource {
-    try EntropyConfiguration.system.makeSource()
+    try EntropyConfiguration.testingSystemOnly.makeSource(allowComputational: true)
 }
 
 func readAll(_ url: URL) throws -> [UInt8] { Array(try Data(contentsOf: url)) }

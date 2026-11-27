@@ -105,10 +105,12 @@ struct EntropyHealthTests {
 
     @Test("/dev/random passes start-up and a 1 MiB statistics window")
     func systemPasses() throws {
-        let reports = try EntropyConfiguration.system.selfTest()
-        #expect(reports.count == 1)
-        #expect(reports[0].passed)
-        #expect(abs(reports[0].chiSquareZ) < HealthTests.zLimit)
+        let source = try HealthTestedSource(DeviceEntropySource(path: "/dev/random", isPhysical: false))
+        var buf = [UInt8](repeating: 0, count: 1 << 20)
+        try buf.withUnsafeMutableBytes { try source.fill($0) }
+        let report = try #require(source.lastReport)
+        #expect(report.passed)
+        #expect(abs(report.chiSquareZ) < HealthTests.zLimit)
     }
 
     @Test("χ² of a perfectly flat histogram is far in the lower tail")

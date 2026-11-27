@@ -51,9 +51,9 @@ final class AppState {
 
     @ObservationIgnored let service: VaultService
     @ObservationIgnored private var task: Task<Void, Never>?
-    // v2: secure defaults (auto-detected TRNG ⊕ /dev/random). Older saved
-    // settings are ignored so every install starts from the recommended configuration.
-    @ObservationIgnored private let defaultsKey = "entropyConfiguration.v2"
+    // v3: webcam is the default physical source; /dev/random is only a safety net.
+    // Older saved settings are ignored so every install starts from the default.
+    @ObservationIgnored private let defaultsKey = "entropyConfiguration.v3"
 
     init() {
         do {
@@ -127,26 +127,7 @@ final class AppState {
 
     // MARK: workflows
 
-    /// Secure by default: without a physical entropy source, ask before
-    /// generating computational-only keys (the engine refuses otherwise).
-    private func allowComputationalEntropy() -> Bool? {
-        let resolved = entropy.resolved()
-        if resolved.isInformationTheoretic { return false }
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = "No physical entropy source"
-        alert.informativeText =
-            "No hardware TRNG is connected and no other physical source is enabled. A key made only from macOS /dev/random is computationally secure — exactly what fails in the P = NP scenario PadVault guards against.\n\nConnect a hardware TRNG (e.g. OneRNG) for information-theoretic keys."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Use /dev/random Anyway")
-        return alert.runModal() == .alertSecondButtonReturn ? true : nil
-    }
-
     func create(_ request: CreateVaultRequest) {
-        guard let allow = allowComputationalEntropy() else { return }
-        var allowed = request
-        allowed.allowComputationalEntropy = allow
-        let request = allowed
         run("Create Vault", { try $0.createVault(request, progress: $1) }) { [weak self] result in
             let size = ByteCountFormatter.string(fromByteCount: Int64(result.capacity), countStyle: .binary)
             let message =
@@ -173,9 +154,7 @@ final class AppState {
 
     func lock(destination: KeyDestination) {
         guard let session else { return }
-        guard let allow = allowComputationalEntropy() else { return }
-        let request = LockRequest(
-            session: session, destination: destination, entropy: entropy, allowComputationalEntropy: allow)
+        let request = LockRequest(session: session, destination: destination, entropy: entropy)
         run("Lock & Re-Key", { try $0.lock(request, progress: $1) }) { [weak self] result in
             self?.session = nil
             let message =

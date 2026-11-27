@@ -21,7 +21,7 @@ struct AboutView: View {
                 )
                 section(
                     "Honest limits",
-                    "• macOS /dev/random is a CSPRNG — use a hardware TRNG for real information-theoretic keys.\n• Flash media cannot guarantee that an overwritten key is physically gone.\n• While unlocked, plaintext is in RAM; macOS swap, hibernation images and app caches are protected only by computational encryption.\n• The OS, firmware and this app must be trustworthy. See docs/THREAT_MODEL.md."
+                    "• Keys come from webcam sensor noise by default. Its entropy is estimated conservatively, but a hardware TRNG is stronger. macOS /dev/random is a CSPRNG and is only ever XORed in as a safety net, never used alone.\n• Flash media cannot guarantee that an overwritten key is physically gone.\n• While unlocked, plaintext is in RAM; macOS swap, hibernation images and app caches are protected only by computational encryption.\n• The OS, firmware and this app must be trustworthy. See docs/THREAT_MODEL.md."
                 )
             }
             .padding(28)

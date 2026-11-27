@@ -2,23 +2,23 @@
 
 A One-Time Pad is exactly as secure as its key is random. This is the weakest and most important link.
 
-PadVault can combine several sources. **Every enabled source is XORed together**, so the result is at least as unpredictable as the best one. Adding a source never makes keys weaker.
+PadVault combines several sources. **Every enabled source is XORed together**, so the result is at least as unpredictable as the best one.
 
-| Source | Physical? | Path to the pad |
-|---|---|---|
-| USB TRNG, conditioned output | yes | health tests (H = 8) → XOR |
-| USB TRNG, raw (OneRNG or other) | yes | entropy estimate → health tests → **Toeplitz extractor** → health tests → XOR |
-| Webcam sensor noise (experimental) | yes | entropy estimate → health tests → **Toeplitz extractor** → health tests → XOR |
-| System `/dev/random` | **no** (CSPRNG) | health tests (H = 8) → XOR |
+| Source | Default | Physical? | Path to the pad |
+|---|---|---|---|
+| Webcam sensor noise | **on** | yes | entropy estimate → health tests → **Toeplitz extractor** → health tests → XOR |
+| USB TRNG, raw (OneRNG or other) | auto-detected | yes | entropy estimate → health tests → **Toeplitz extractor** → health tests → XOR |
+| USB TRNG, conditioned output | auto-detected | yes | health tests (H = 8) → XOR |
+| macOS `/dev/random` | on, safety net only | **no** (CSPRNG) | health tests (H = 8) → XOR, **never alone** |
 
-Pads are information-theoretically secure only if at least one *physical* source is enabled and honest. No hash function appears anywhere in this chain.
+Pads are information-theoretically secure only if at least one *physical* source is enabled and its entropy is correctly estimated. No hash function appears anywhere in this chain.
 
-## Secure defaults
+## Defaults and rules
 
-- **Default sources:** auto-detected hardware TRNG ⊕ `/dev/random`. Known devices are recognised by USB vendor/product ID: OneRNG `1d50:6086` (raw mode + extractor), TrueRNG `04d8:f5fe` and TrueRNGpro `16d0:0aa0` (conditioned). If several are present, open hardware is preferred. A device you pin manually always wins over auto-detection.
-- **No physical source, no key.** Creating a vault or re-keying fails with "No physical entropy source" unless the request explicitly allows computational-only keys. The app asks every time, and Cancel is the default button. This is enforced in `VaultService`, not just the UI.
-- **Webcam: opt-in.** It's experimental, prompts for camera permission and lights the camera, so it is never turned on silently.
-- *Entropy & Ledger → Restore Secure Defaults* returns to this configuration. Settings saved by 0.1.x are ignored after upgrading, so every install starts here.
+- **The webcam is the default physical source.** Most users have no hardware TRNG, but every Mac has a camera.
+- **Hardware TRNGs are auto-detected** by USB vendor/product ID and added: OneRNG `1d50:6086` (raw mode + extractor), TrueRNG `04d8:f5fe` and TrueRNGpro `16d0:0aa0` (conditioned). A device you pin manually always wins over auto-detection.
+- **`/dev/random` is never used alone.** It's XORed underneath the physical sources as a safety net. That can't weaken a key, but if the webcam's entropy were ever overestimated (or its firmware misbehaved), keys stay as hard to guess as the kernel CSPRNG instead of becoming weak. A configuration with no physical source is invalid, and key generation is refused in the engine (`computationalEntropyOnly`), with **no override**. The only bypass is internal to the test suite, because CI has no camera.
+- *Entropy & Ledger → Restore Secure Defaults* returns to this configuration. Settings saved by earlier versions are reset on upgrade.
 
 ## Why not an online randomness service?
 
@@ -54,7 +54,7 @@ It then discards the first 4 KiB, measures the raw stream's min-entropy, and run
 
 Throughput is limited by the device. Expect roughly 10–50 KB/s of *extracted* output from a OneRNG, so a 100 MiB key takes about an hour or more.
 
-### Webcam sensor noise (experimental)
+### Webcam sensor noise (default)
 
 Each sample is the per-pixel temporal difference of the camera's luma plane between consecutive frames, `(Yₜ − Yₜ₋₁) mod 256`. That cancels the static scene and leaves mostly shot, thermal and read noise. Frames are never stored. Only the difference bytes enter a page-locked ring buffer, and they are wiped as they're consumed. The camera light is on while keys are generated.
 
@@ -62,7 +62,7 @@ Practical notes:
 
 - **Point the camera at a dim, static scene** such as a blank wall. With the lens fully covered, many cameras clamp to black, the estimate comes out too low, and PadVault refuses to use the camera.
 - The camera's image processor applies **temporal noise reduction** before macOS sees a frame, which removes some of the very noise being harvested. The entropy estimate measures what's actually left.
-- Neighbouring pixels and consecutive frames are correlated in ways a simple estimator can't fully see. That's why a 2× safety margin is applied, and why this source is labelled experimental. **Use it alongside a hardware TRNG and `/dev/random`, not instead of them.**
+- Neighbouring pixels and consecutive frames are correlated in ways a simple estimator can't fully see. That's why a 2× safety margin is applied and `/dev/random` stays XORed underneath. **A hardware TRNG is stronger; add one if you can.**
 - Camera firmware has to be trusted.
 - macOS asks for camera permission the first time.
 

@@ -129,8 +129,8 @@ struct ExtractorTests {
         let data = try JSONEncoder().encode(c)
         #expect(try JSONDecoder().decode(EntropyConfiguration.self, from: data) == c)
         #expect(c.isInformationTheoretic && c.isValid)
-        #expect(!EntropyConfiguration.system.isInformationTheoretic)
-        #expect(!EntropyConfiguration(useSystem: false, autoDetectHardware: false).isValid)
+        #expect(!EntropyConfiguration.testingSystemOnly.isInformationTheoretic)
+        #expect(!EntropyConfiguration(useSystem: true, useWebcam: false, autoDetectHardware: false).isValid)
         #expect(EntropyConfiguration(useSystem: true, useWebcam: true).relyOnExperimental)
     }
 

@@ -13,6 +13,7 @@ struct LifecycleIntegrationTests {
     func lifecycle() throws {
         let dir = try TempDir()
         let service = try VaultService(supportDirectory: dir.file("support"))
+        service.allowComputationalEntropyForTesting = true  // CI has no camera or TRNG
         let src = dir.file("src")
         try FileManager.default.createDirectory(at: src.appendingPathComponent("nested"), withIntermediateDirectories: true)
         try Data("hello pad".utf8).write(to: src.appendingPathComponent("nested/note.txt"))
@@ -23,7 +24,7 @@ struct LifecycleIntegrationTests {
         let created = try service.createVault(
             .init(
                 contents: .folder(src), capacity: nil, vaultURL: vault,
-                keyDestination: .keyFile(key), entropy: .system, allowComputationalEntropy: true)
+                keyDestination: .keyFile(key), entropy: .testingSystemOnly)
         ) { _ in }
         #expect(service.ledger.isConsumed(created.keyID))
 
@@ -39,7 +40,7 @@ struct LifecycleIntegrationTests {
 
         let oldKeyBytes = try readAll(key)
         let locked = try service.lock(
-            .init(session: session, destination: .keyFile(key), entropy: .system, allowComputationalEntropy: true)
+            .init(session: session, destination: .keyFile(key), entropy: .testingSystemOnly)
         ) { _ in }
         #expect(locked.newKeyID != created.keyID)
         #expect(service.ledger.isDestroyed(created.keyID))
@@ -64,19 +65,20 @@ struct LifecycleIntegrationTests {
     func shamirLifecycle() throws {
         let dir = try TempDir()
         let service = try VaultService(supportDirectory: dir.file("support"))
+        service.allowComputationalEntropyForTesting = true  // CI has no camera or TRNG
         let shares = (1...3).map { dir.file("s\($0).key") }
         let vault = dir.file("s.otp")
         _ = try service.createVault(
             .init(
                 contents: .empty, capacity: 2 << 20, vaultURL: vault,
-                keyDestination: .shares(threshold: 2, urls: shares), entropy: .system, allowComputationalEntropy: true)
+                keyDestination: .shares(threshold: 2, urls: shares), entropy: .testingSystemOnly)
         ) { _ in }
         let session = try service.unlock(.init(vaultURL: vault, key: .shares([shares[1], shares[2]]), workspaceBytes: 0)) { _ in }
         try Data("x".utf8).write(to: URL(fileURLWithPath: session.disk.mountPoint).appendingPathComponent("x.txt"))
         let result = try service.lock(
             .init(
                 session: session, destination: .shares(threshold: 2, urls: shares),
-                entropy: .system, allowComputationalEntropy: true)
+                entropy: .testingSystemOnly)
         ) { _ in }
         // Share 1 was not supplied but sits at a destination path with the same key ID,
         // so it is retired too: all three old shares are erased, none left behind.

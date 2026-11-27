@@ -29,6 +29,7 @@ Native macOS SwiftUI app (SwiftPM, no Xcode project) for One-Time Pad vaults: a 
 ## Invariants (don't break)
 
 - No computational crypto or user-space PRNG in the key/data path, tests included (test randomness is `/dev/random`).
+- Keys always need a physical source (webcam by default, or a TRNG). `/dev/random` is only an XOR safety net. The sole bypass is the internal `VaultService.allowComputationalEntropyForTesting` / `makeSource(allowComputational:)`, for tests only. Never expose it publicly.
 - Pad bytes are used once: never bypass `OTPEngine.encrypt` + ledger claim.
 - Plaintext only in pipes, `SecureBuffer`s and the RAM disk. No temp files.
 - Failure paths wipe partial keys and vaults. Never extract before the ciphertext tag verifies.

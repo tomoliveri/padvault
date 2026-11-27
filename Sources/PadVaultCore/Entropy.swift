@@ -323,18 +323,19 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
     }
 
     public var hardware: Hardware?
-    /// macOS `/dev/random`. NOTE: on macOS this is the kernel's CSPRNG
-    /// (seeded from hardware noise), *not* raw hardware entropy. It is only
-    /// computationally secure, which is exactly what PadVault's threat model
-    /// assumes may fail.
+    /// XOR in macOS `/dev/random` as a **safety net** beneath the physical
+    /// sources. It is the kernel CSPRNG (only computationally secure), so it is
+    /// never used on its own: XORing it in can't weaken a key, but if a
+    /// physical source's entropy is overestimated it keeps the key from being
+    /// guessable.
     public var useSystem: Bool
-    /// Experimental: image-sensor noise from the default camera.
+    /// Image-sensor noise from the default camera (the default physical source).
     public var useWebcam: Bool
     /// When no device is pinned, use the best plugged-in known TRNG (see `TRNGDetector`).
     public var autoDetectHardware: Bool
 
     public init(
-        hardware: Hardware? = nil, useSystem: Bool = true, useWebcam: Bool = false,
+        hardware: Hardware? = nil, useSystem: Bool = true, useWebcam: Bool = true,
         autoDetectHardware: Bool = true
     ) {
         self.hardware = hardware
@@ -345,11 +346,12 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
 
     public static let systemDevicePath = "/dev/random"
 
-    /// The secure default: any detected hardware TRNG ⊕ `/dev/random`.
+    /// The default: webcam noise ⊕ any auto-detected hardware TRNG ⊕ `/dev/random` safety net.
     public static let recommended = EntropyConfiguration()
 
-    /// `/dev/random` only. Computationally secure; for tests and explicit opt-in.
-    public static let system = EntropyConfiguration(autoDetectHardware: false)
+    /// `/dev/random` alone. Not information-theoretic, and refused by
+    /// `makeSource()`. Internal so only tests can use it, via the explicit bypass.
+    static let testingSystemOnly = EntropyConfiguration(useWebcam: false, autoDetectHardware: false)
 
     /// This configuration with an auto-detected TRNG filled in (if any).
     public func resolved(detected: [DetectedTRNG]? = nil) -> EntropyConfiguration {
@@ -363,16 +365,19 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
 
     public static func hardware(devicePath: String, profile: HardwareProfile = .conditioned) -> EntropyConfiguration {
         EntropyConfiguration(
-            hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: false, autoDetectHardware: false)
+            hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: false, useWebcam: false,
+            autoDetectHardware: false)
     }
 
     public static func mixed(devicePath: String, profile: HardwareProfile = .conditioned) -> EntropyConfiguration {
         EntropyConfiguration(
-            hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: true, autoDetectHardware: false)
+            hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: true, useWebcam: false,
+            autoDetectHardware: false)
     }
 
+    /// At least one *physical* source is selected. `/dev/random` alone never counts.
     public var isValid: Bool {
-        (hardware.map { !$0.devicePath.isEmpty } ?? false) || useSystem || useWebcam || autoDetectHardware
+        (hardware.map { !$0.devicePath.isEmpty } ?? false) || useWebcam || autoDetectHardware
     }
 
     public var title: String {
@@ -383,21 +388,28 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
             parts.append("auto-detected TRNG")
         }
         if useWebcam { parts.append("Webcam noise") }
-        if useSystem { parts.append("System (/dev/random)") }
+        if useSystem { parts.append("/dev/random safety net") }
         return parts.isEmpty ? "None" : parts.joined(separator: " ⊕ ")
     }
 
     /// Whether pads from this configuration can be information-theoretically secure.
     public var isInformationTheoretic: Bool { hardware != nil || useWebcam }
 
-    /// True when the only physical source is the experimental webcam source.
+    /// True when the webcam is the only physical source (no hardware TRNG).
     public var relyOnExperimental: Bool { hardware == nil && useWebcam }
 
-    /// Builds the pipeline, resolving auto-detection first.
+    /// Builds the pipeline, resolving auto-detection first. Refuses unless at
+    /// least one physical source is available: PadVault never makes keys from
+    /// `/dev/random` alone.
     public func makeSource() throws -> EntropyPipeline {
+        try makeSource(allowComputational: false)
+    }
+
+    /// `allowComputational` exists only for the test suite (internal access).
+    func makeSource(allowComputational: Bool) throws -> EntropyPipeline {
         let config = resolved()
-        guard config.hardware != nil || !autoDetectHardware || useSystem || useWebcam else {
-            throw PadVaultError.invalidRequest("No hardware TRNG detected and no other source enabled.")
+        guard config.isInformationTheoretic || allowComputational else {
+            throw PadVaultError.computationalEntropyOnly(config.title)
         }
         return try config.buildPipeline()
     }

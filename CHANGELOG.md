@@ -4,6 +4,11 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Changed
+- **The webcam is now the default entropy source**, since most users have no hardware TRNG. Hardware TRNGs are still auto-detected and added, and can be pinned.
+- **`/dev/random` is never used on its own.** It's only XORed underneath a physical source as a safety net. A configuration without a physical source is invalid, and key generation is refused with no override (the "use /dev/random anyway" prompt is gone).
+- Saved entropy settings from earlier versions are reset to the new default.
+
 ## [0.2.0] - 2026-11-27
 
 ### Security

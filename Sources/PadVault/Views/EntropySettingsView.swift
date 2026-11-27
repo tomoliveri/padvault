@@ -9,7 +9,7 @@ struct EntropySettingsView: View {
     @ViewState private var devicePath = ""
     @ViewState private var profile = HardwareProfile.conditioned
     @ViewState private var useSystem = true
-    @ViewState private var useWebcam = false
+    @ViewState private var useWebcam = true
     @ViewState private var autoDetect = true
     @ViewState private var detected: [DetectedTRNG] = []
     @ViewState private var devices: [String] = []
@@ -55,17 +55,19 @@ struct EntropySettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Toggle("Webcam sensor noise (experimental)", isOn: $useWebcam)
+                Toggle("Webcam sensor noise (default)", isOn: $useWebcam)
                 if useWebcam {
                     Text(
-                        "Uses frame-to-frame sensor noise from the default camera. Frames are never stored, and nothing is hashed: the noise is measured, health-tested and run through a Toeplitz extractor. The camera light comes on while keys are generated. Point it at a dim, static scene (a blank wall). With the lens fully covered, many cameras clamp to black and give too little noise."
+                        "Frame-to-frame sensor noise from the default camera. Frames are never stored, and nothing is hashed: the noise is measured (with a 2× safety margin), health-tested and run through a Toeplitz extractor. The camera light comes on while keys are generated. Point it at a dim, static scene such as a blank wall. With the lens fully covered, many cameras clamp to black and give too little noise. A hardware TRNG is stronger if you have one."
+
                     )
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
 
-                Toggle("System /dev/random (kernel CSPRNG)", isOn: $useSystem)
+                Toggle("XOR in /dev/random as a safety net", isOn: $useSystem)
                 Text(
-                    "Fast, but only computationally secure: if P = NP its output may be predictable. Keep it on as a safety net. XORing it in never makes keys weaker."
+                    "Never used on its own: macOS /dev/random is a kernel CSPRNG, only computationally secure. XORed underneath a physical source it can't weaken a key, but if that source's entropy is ever overestimated, it keeps the key from being guessable."
+
                 )
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
@@ -117,21 +119,23 @@ struct EntropySettingsView: View {
 
     @ViewBuilder private var summary: some View {
         let c = current.resolved(detected: detected)
-        if !c.isValid {
-            WarningText(text: "Enable at least one source.")
+        if !current.isValid {
+            WarningText(
+                text: "Enable a physical source (webcam or hardware TRNG). PadVault never makes keys from /dev/random alone.")
         } else if !c.isInformationTheoretic {
             WarningText(
                 text:
-                    "No physical source available: PadVault will refuse to make keys unless you explicitly allow computational-only (/dev/random) keys."
+                    "No hardware TRNG detected and the webcam is off: keys cannot be generated until a physical source is available."
             )
         } else if c.relyOnExperimental {
-            WarningText(text: "The webcam is the only physical source. It's experimental, so prefer adding a hardware TRNG.")
-        } else {
             Label(
-                "Physical entropy source enabled: keys can be information-theoretically secure.",
-                systemImage: "checkmark.seal.fill"
+                "Webcam noise is the physical source. Run the health test to check your camera gives enough noise.",
+                systemImage: "camera.aperture"
             )
-            .foregroundStyle(.green)
+            .foregroundStyle(.secondary)
+        } else {
+            Label("Hardware TRNG in use: keys can be information-theoretically secure.", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
         }
     }
 
