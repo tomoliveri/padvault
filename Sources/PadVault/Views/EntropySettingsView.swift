@@ -13,6 +13,8 @@ struct EntropySettingsView: View {
     @ViewState private var useMicrophone = true
     @ViewState private var useTimingJitter = true
     @ViewState private var skipped: [String] = []
+    @ViewState private var cameraNames: [String] = []
+    @ViewState private var audioNames: [String] = []
     @ViewState private var autoDetect = true
     @ViewState private var detected: [DetectedTRNG] = []
     @ViewState private var devices: [String] = []
@@ -58,19 +60,24 @@ struct EntropySettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Toggle("Webcam sensor noise (default)", isOn: $useWebcam)
+                Toggle("Cameras: every connected camera, including an iPhone", isOn: $useWebcam)
                 if useWebcam {
+                    Text(cameraNames.isEmpty ? "No camera detected." : "Detected: " + cameraNames.joined(separator: ", "))
+                        .font(.caption)
                     Text(
-                        "Frame-to-frame sensor noise from the default camera. Frames are never stored, and nothing is hashed: the noise is measured (with a 2× safety margin), health-tested and run through a Toeplitz extractor. The camera light comes on while keys are generated. Point it at a dim, static scene such as a blank wall. If your camera's noise reduction leaves little noise, PadVault simply uses more frames per key byte (slower), or skips the camera and uses the other sources."
+                        "Frame-to-frame sensor noise (luma and colour) from each camera, each an independent source. PadVault picks the best format (up to 1080p, 10-bit if offered), skips 1.5 s of warm-up, locks exposure, removes brightness shifts, and never stores frames. Nothing is hashed. Camera lights come on while keys are generated. Dim, static scenes are noisiest. Tip: an iPhone near the Mac (Continuity Camera) adds a second camera."
 
                     )
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
 
-                Toggle("Microphone noise floor", isOn: $useMicrophone)
+                Toggle("Microphones and audio inputs: every connected input", isOn: $useMicrophone)
                 if useMicrophone {
+                    Text(audioNames.isEmpty ? "No audio input detected." : "Detected: " + audioNames.joined(separator: ", "))
+                        .font(.caption)
                     Text(
-                        "The least-significant bits of the audio converter's noise. Audio is never recorded or stored. Quieter rooms are better. The orange microphone indicator shows while keys are generated."
+                        "The low bits of each input's converter noise, all channels at the native rate. Audio is never recorded or stored. A USB audio interface (24-bit, 96–192 kHz, input unplugged) is a fast, strong source. Inputs that gate silence are dropped automatically."
+
                     )
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -182,6 +189,8 @@ struct EntropySettingsView: View {
     private func load() {
         devices = EntropyConfiguration.availableSerialDevices()
         detected = TRNGDetector.detect()
+        cameraNames = WebcamEntropySource.availableCameras().map(\.localizedName)
+        audioNames = MicrophoneEntropySource.availableInputs().map(\.localizedName)
         let e = state.entropy
         autoDetect = e.autoDetectHardware
         useHardware = e.hardware != nil

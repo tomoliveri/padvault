@@ -1,4 +1,5 @@
-import AVFoundation
+public import AVFoundation
+import CoreMedia
 import Darwin
 public import Foundation
 
@@ -85,63 +86,101 @@ final class FlagBox: @unchecked Sendable {
     var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
 }
 
-/// The microphone's **noise floor**: the least-significant byte of each audio
-/// sample at 16-bit scale, where thermal and converter noise dominate. Audio is
-/// never stored. Each buffer is reduced to its low bytes and wiped. Raw bytes
-/// go through `RawSourcePipeline` (estimate → health tests → Toeplitz extractor).
+/// An audio input's **noise floor**: the least-significant byte of every
+/// sample (16-bit scale, all channels, native sample rate), where thermal and
+/// converter noise dominate. Works with built-in microphones and external
+/// audio interfaces. A 24-bit interface at 96–192 kHz is an excellent source.
+/// Audio is never stored. Each buffer is reduced to its low bytes and wiped.
+/// Raw bytes go through `RawSourcePipeline` (estimate → health tests → Toeplitz extractor).
 ///
 /// Caveats: loud, predictable sound raises the measured spread without adding
 /// secret noise, so use it in a quiet room. Some devices gate silence to
-/// digital zero, which the estimate detects (and the source is then skipped).
-public final class MicrophoneEntropySource: EntropySource, @unchecked Sendable {
+/// digital zero, which the health tests catch, and the source is then dropped.
+public final class MicrophoneEntropySource: NSObject, EntropySource, AVCaptureAudioDataOutputSampleBufferDelegate,
+    @unchecked Sendable
+{
     public static let claimedEntropyPerByte = 2.0
 
-    public let name = "Microphone noise floor"
+    public let name: String
     public let isPhysical = true
 
-    private let engine = AVAudioEngine()
+    private let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "padvault.audio-entropy")
     private let ring = SampleRing(capacity: 4 << 20)
     private let timeout: TimeInterval
 
-    public init(timeout: TimeInterval = 10) throws {
+    /// Every audio input device (built-in microphones, USB/Thunderbolt interfaces).
+    public static func availableInputs() -> [AVCaptureDevice] {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified)
+        var seen = Set<String>()
+        return session.devices.filter { seen.insert($0.uniqueID).inserted }
+    }
+
+    public init(device: AVCaptureDevice, timeout: TimeInterval = 10) throws {
         self.timeout = timeout
+        name = "Audio (\(device.localizedName))"
+        super.init()
         try requestCaptureAccess(.audio, device: "microphone", settingsPane: "Microphone")
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw PadVaultError.entropyFailure("no microphone input available")
+        let input = try AVCaptureDeviceInput(device: device)
+        let output = AVCaptureAudioDataOutput()
+        // Interleaved 32-bit float at the device's native rate and channel count.
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        output.setSampleBufferDelegate(self, queue: queue)
+        session.beginConfiguration()
+        guard session.canAddInput(input), session.canAddOutput(output) else {
+            session.commitConfiguration()
+            throw PadVaultError.entropyFailure("\(device.localizedName) cannot deliver audio")
         }
-        let ring = self.ring
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
-            guard let channels = buffer.floatChannelData else { return }
-            let frames = Int(buffer.frameLength)
-            guard frames > 0 else { return }
-            let lowBytes = SecureBuffer(count: frames)
+        session.addInput(input)
+        session.addOutput(output)
+        session.commitConfiguration()
+        session.startRunning()
+    }
+
+    deinit { session.stopRunning() }
+
+    public func captureOutput(
+        _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
+    ) {
+        var needed = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &needed, bufferListOut: nil, bufferListSize: 0,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
+        guard needed > 0 else { return }
+        let listMemory = UnsafeMutableRawPointer.allocate(byteCount: needed, alignment: 16)
+        defer { listMemory.deallocate() }
+        let list = listMemory.bindMemory(to: AudioBufferList.self, capacity: 1)
+        var block: CMBlockBuffer?
+        guard
+            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: list, bufferListSize: needed,
+                blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+                flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &block) == noErr
+        else { return }
+        for buffer in UnsafeMutableAudioBufferListPointer(list) {
+            guard let data = buffer.mData else { continue }
+            let count = Int(buffer.mDataByteSize) / 4
+            guard count > 0 else { continue }
+            let samples = data.assumingMemoryBound(to: Float32.self)
+            let lowBytes = SecureBuffer(count: count)
             let out = lowBytes.base.assumingMemoryBound(to: UInt8.self)
-            let samples = channels[0]
-            for i in 0..<frames {
+            for i in 0..<count {
                 let v = Int32(max(-1, min(1, samples[i])) * 32767)
                 out[i] = UInt8(truncatingIfNeeded: v)
             }
-            ring.append(lowBytes.base, count: frames)
+            ring.append(lowBytes.base, count: count)
         }
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            throw PadVaultError.entropyFailure("microphone could not start: \(error.localizedDescription)")
-        }
-    }
-
-    deinit {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
     }
 
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
         guard let base = buffer.baseAddress, buffer.count > 0 else { return }
-        try ring.read(into: base, count: buffer.count, timeout: timeout, stalled: "the microphone stopped delivering audio")
+        try ring.read(into: base, count: buffer.count, timeout: timeout, stalled: "\(name) stopped delivering audio")
     }
 
     public func discardBuffered() { ring.drain() }

@@ -93,8 +93,8 @@ There are **no** block ciphers, stream ciphers, hashes, KDFs or software PRNGs a
 
 | Source | Default | Notes |
 |---|---|---|
-| **Webcam sensor noise** | on | Frame-to-frame luma differences (shot, thermal, read noise). Frames are never stored. The camera light is on while keys are made. |
-| **Microphone noise floor** | on | Low bits of the audio converter's noise. Audio is never recorded. Quieter is better. |
+| **Cameras** (all: built-in, USB, iPhone) | on | Frame-to-frame luma + chroma differences with exposure lock and brightness-shift removal. Frames are never stored. Camera lights are on while keys are made. |
+| **Audio inputs** (all: mics, USB interfaces) | on | Low bits of converter noise, all channels, native rate. Audio is never recorded. A $50 USB audio interface is a fast source. |
 | **CPU timing jitter** | on | jitterentropy-style memory-walk timing. No permission needed. Credited very conservatively. |
 | **Hardware TRNG** (OneRNG, TrueRNG, other) | auto-detected | The strongest option, kept as its own XOR input. OneRNG runs raw through PadVault's extractor. |
 | macOS `/dev/random` | **safety net only** | Never used alone. XORed underneath; it can't weaken a key. |

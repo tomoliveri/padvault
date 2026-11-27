@@ -640,16 +640,36 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
             do { measured.append(try make()) } catch { skipped.append("\(name) skipped: \(error.localizedDescription)") }
         }
         if webcam {
-            attempt("Webcam") {
-                try RawSourcePipeline.measure(
-                    raw: WebcamEntropySource(), claimedEntropyPerByte: WebcamEntropySource.claimedEntropyPerByte,
-                    estimationBytes: WebcamEntropySource.estimationBytes)
+            do {
+                try requestCaptureAccess(.video, device: "camera", settingsPane: "Camera")
+                let cameras = WebcamEntropySource.availableCameras()
+                if cameras.isEmpty { skipped.append("Webcam skipped: no camera found") }
+                for camera in cameras {
+                    attempt("Camera (\(camera.localizedName))") {
+                        try RawSourcePipeline.measure(
+                            raw: WebcamEntropySource(device: camera),
+                            claimedEntropyPerByte: WebcamEntropySource.claimedEntropyPerByte,
+                            estimationBytes: WebcamEntropySource.estimationBytes)
+                    }
+                }
+            } catch {
+                skipped.append("Webcam skipped: \(error.localizedDescription)")
             }
         }
         if microphone {
-            attempt("Microphone") {
-                try RawSourcePipeline.measure(
-                    raw: MicrophoneEntropySource(), claimedEntropyPerByte: MicrophoneEntropySource.claimedEntropyPerByte)
+            do {
+                try requestCaptureAccess(.audio, device: "microphone", settingsPane: "Microphone")
+                let inputs = MicrophoneEntropySource.availableInputs()
+                if inputs.isEmpty { skipped.append("Microphone skipped: no audio input found") }
+                for input in inputs {
+                    attempt("Audio (\(input.localizedName))") {
+                        try RawSourcePipeline.measure(
+                            raw: MicrophoneEntropySource(device: input),
+                            claimedEntropyPerByte: MicrophoneEntropySource.claimedEntropyPerByte)
+                    }
+                }
+            } catch {
+                skipped.append("Microphone skipped: \(error.localizedDescription)")
             }
         }
         if jitter {

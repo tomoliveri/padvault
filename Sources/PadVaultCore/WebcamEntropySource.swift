@@ -4,70 +4,97 @@ import CoreVideo
 import Darwin
 public import Foundation
 
-/// Raw image-sensor noise from the default camera: PadVault's default physical source.
+/// Raw image-sensor noise from one camera (built-in, USB, or an iPhone via
+/// Continuity Camera). Each camera is an independent source in the pool.
 ///
-/// Each sample is the per-pixel *temporal difference* of the luma and chroma
-/// planes between consecutive frames, `(P_t − P_{t−1}) mod 256`, emitted in a
-/// **scattered order** that spreads every run of samples across the whole frame,
-/// so no extractor block can sit entirely in a flat or clipped region. That cancels the
-/// static scene and leaves mostly shot, thermal and read noise. These raw
-/// samples are biased and correlated, so they go through `RawSourcePipeline`:
-/// a min-entropy estimate with a 2× safety margin, health tests, then the
-/// Toeplitz extractor, with block sizes that grow as the per-byte entropy
-/// shrinks. **Nothing here is hashed.**
+/// Per frame, for every sample of the luma and chroma planes:
 ///
-/// Caveats (see docs/ENTROPY.md):
-/// - The camera's image processor applies temporal noise reduction, which
-///   leaves little noise per pixel. The extractor compensates by consuming
-///   more pixels per output byte.
-/// - Camera firmware has to be trusted, and min-entropy estimation can't see
-///   every correlation, hence the margin and the other pooled sources.
-/// - Frames are never stored. Only difference bytes enter a locked ring
-///   buffer, and they are wiped as they are consumed.
+///     d = (P_t − P_{t−1}) mod 2^bits        temporal difference (8- or 10-bit)
+///     d' = d − mode(d over the plane)       removes global exposure / white-balance shifts
+///     emit low byte of d', in scattered order across the whole frame
+///
+/// Reliability measures, so the camera keeps passing its health tests:
+/// - **Warm-up:** the first 1.5 s of frames (auto-exposure converging) are ignored.
+/// - **Locking:** exposure, white balance and focus are locked after warm-up where supported.
+/// - **Shift removal:** subtracting each plane's most common difference strips
+///   brightness changes that would otherwise make most samples identical.
+/// - **Duplicate frames** (no change at all) are dropped.
+/// - **Scattered order** spreads every run of samples across the frame, so no
+///   extractor block can sit inside a flat or clipped region.
+/// - **Best format:** highest resolution (up to 1080p) at the highest frame
+///   rate, and 10-bit samples when the camera offers them.
+///
+/// Frames are never stored. Only difference bytes enter a locked ring buffer,
+/// and they are wiped as they are consumed. **Nothing here is hashed.**
 public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoDataOutputSampleBufferDelegate,
     @unchecked Sendable
 {
     /// Upper bound credited per difference byte before measurement and margin.
     public static let claimedEntropyPerByte = 1.0
-    /// Bytes drawn for the start-up entropy estimate: several frames' worth,
-    /// cheap at camera data rates.
+    /// Bytes drawn for the start-up entropy estimate (several frames).
     public static let estimationBytes = 4 << 20
+    static let warmUp: TimeInterval = 1.5
+    static let maxPixels = 1920 * 1080
 
-    public let name = "Webcam sensor noise"
+    public let name: String
     public let isPhysical = true
+    public private(set) var formatDescription = ""
 
+    private let device: AVCaptureDevice
     private let session = AVCaptureSession()
-    private let queue = DispatchQueue(label: "padvault.webcam-entropy")
+    private let queue = DispatchQueue(label: "padvault.camera-entropy")
     private let ring = SampleRing(capacity: 32 << 20)
     private let timeout: TimeInterval
     // Touched only on `queue`:
-    private var previous: SecureBuffer?
-    private var raster: SecureBuffer?
+    private var previous: SecureBuffer?  // UInt16 per sample
+    private var wide: SecureBuffer?  // UInt16 per sample (difference)
+    private var narrow: SecureBuffer?  // UInt8 per sample
     private var scattered: SecureBuffer?
     private var stride = 1
+    private var firstFrame: Date?
+    private var locked = false
     public private(set) var droppedDuplicateFrames = 0
 
-    public init(timeout: TimeInterval = 10) throws {
-        self.timeout = timeout
-        super.init()
+    /// All cameras PadVault can sample, each a physically separate sensor.
+    /// Desk View is excluded: it is derived from the same iPhone camera.
+    public static func availableCameras() -> [AVCaptureDevice] {
+        let session = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video,
+            position: .unspecified)
+        var seen = Set<String>()
+        return session.devices.filter { seen.insert($0.uniqueID).inserted }
+    }
+
+    public convenience init(timeout: TimeInterval = 10) throws {
         try requestCaptureAccess(.video, device: "camera", settingsPane: "Camera")
-        guard let device = AVCaptureDevice.default(for: .video) else {
+        guard let device = Self.availableCameras().first ?? AVCaptureDevice.default(for: .video) else {
             throw PadVaultError.entropyFailure("no camera found")
         }
+        try self.init(device: device, timeout: timeout)
+    }
+
+    public init(device: AVCaptureDevice, timeout: TimeInterval = 10) throws {
+        self.device = device
+        self.timeout = timeout
+        name = "Camera (\(device.localizedName))"
+        super.init()
+        try requestCaptureAccess(.video, device: "camera", settingsPane: "Camera")
         let input = try AVCaptureDeviceInput(device: device)
         let output = AVCaptureVideoDataOutput()
-        output.videoSettings = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        ]
+        let tenBit = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let pixelFormat =
+            output.availableVideoPixelFormatTypes.contains(tenBit) ? tenBit : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: queue)
         session.beginConfiguration()
         guard session.canAddInput(input), session.canAddOutput(output) else {
             session.commitConfiguration()
-            throw PadVaultError.entropyFailure("camera cannot deliver uncompressed frames")
+            throw PadVaultError.entropyFailure("\(device.localizedName) cannot deliver uncompressed frames")
         }
         session.addInput(input)
         session.addOutput(output)
+        formatDescription = Self.selectBestFormat(device) + (pixelFormat == tenBit ? ", 10-bit" : ", 8-bit")
         session.commitConfiguration()
         session.startRunning()
     }
@@ -75,6 +102,38 @@ public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoD
     deinit {
         session.stopRunning()
     }
+
+    /// Highest resolution (≤ 1080p) at its highest frame rate (≥ 15 fps).
+    static func selectBestFormat(_ device: AVCaptureDevice) -> String {
+        var best: (format: AVCaptureDevice.Format, pixels: Int, range: AVFrameRateRange)?
+        for format in device.formats {
+            let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let pixels = Int(d.width) * Int(d.height)
+            guard pixels <= maxPixels,
+                let range = format.videoSupportedFrameRateRanges.max(by: { $0.maxFrameRate < $1.maxFrameRate }),
+                range.maxFrameRate >= 15
+            else { continue }
+            if let b = best, (b.pixels, b.range.maxFrameRate) >= (pixels, range.maxFrameRate) { continue }
+            best = (format, pixels, range)
+        }
+        guard let best, (try? device.lockForConfiguration()) != nil else { return "default format" }
+        device.activeFormat = best.format
+        device.activeVideoMinFrameDuration = best.range.minFrameDuration
+        device.unlockForConfiguration()
+        let d = CMVideoFormatDescriptionGetDimensions(best.format.formatDescription)
+        return "\(d.width)×\(d.height) @ \(Int(best.range.maxFrameRate)) fps"
+    }
+
+    /// Freeze auto-exposure, white balance and focus once they have converged.
+    private func lockAdjustments() {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+        if device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+        if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+        device.unlockForConfiguration()
+    }
+
+    // MARK: - Pure helpers (unit-tested)
 
     /// A step coprime to `n` near n/φ, so i·step mod n visits every index once
     /// and consecutive samples land far apart in the frame.
@@ -96,6 +155,21 @@ public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoD
         }
     }
 
+    /// Subtracts the most common difference (a global exposure / white-balance
+    /// shift) from `d[0..<n]` (values in 0..<2^bits) and writes low bytes to `out`.
+    static func removeGlobalShift(
+        _ d: UnsafePointer<UInt16>, count n: Int, bits: Int, into out: UnsafeMutablePointer<UInt8>
+    ) {
+        let size = 1 << bits
+        let mask = UInt16(size - 1)
+        var histogram = [Int](repeating: 0, count: size)
+        for i in 0..<n { histogram[Int(d[i])] += 1 }
+        let mode = UInt16(histogram.indices.max { histogram[$0] < histogram[$1] } ?? 0)
+        for i in 0..<n { out[i] = UInt8(truncatingIfNeeded: (d[i] &- mode) & mask) }
+    }
+
+    // MARK: - Capture
+
     public func captureOutput(
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
@@ -104,53 +178,81 @@ public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoD
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
-        // Both planes: luma (Y) and interleaved chroma (CbCr) carry independent sensor noise.
-        var planes: [(base: UnsafeMutableRawPointer, width: Int, height: Int, rowBytes: Int)] = []
+        let format = CVPixelBufferGetPixelFormatType(pb)
+        let isTenBit =
+            format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        let bits = isTenBit ? 10 : 8
+
+        // Planes as (base, samples per row, rows, bytes per row). Chroma is interleaved CbCr.
+        var planes: [(base: UnsafeMutableRawPointer, samples: Int, rows: Int, rowBytes: Int)] = []
         for plane in 0..<CVPixelBufferGetPlaneCount(pb) {
             guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, plane) else { return }
-            let bytesPerPixel = plane == 0 ? 1 : 2
             planes.append(
                 (
-                    base, CVPixelBufferGetWidthOfPlane(pb, plane) * bytesPerPixel,
+                    base, CVPixelBufferGetWidthOfPlane(pb, plane) * (plane == 0 ? 1 : 2),
                     CVPixelBufferGetHeightOfPlane(pb, plane), CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
                 ))
         }
-        let total = planes.reduce(0) { $0 + $1.width * $1.height }
+        let total = planes.reduce(0) { $0 + $1.samples * $1.rows }
         guard total > 0 else { return }
 
-        guard let prev = previous, prev.count == total, let diff = raster, let out = scattered else {
-            let fresh = SecureBuffer(count: total)
+        @inline(__always) func sample(_ row: UnsafeMutableRawPointer, _ x: Int) -> UInt16 {
+            isTenBit
+                ? row.load(fromByteOffset: x * 2, as: UInt16.self) >> 6
+                : UInt16(row.load(fromByteOffset: x, as: UInt8.self))
+        }
+
+        let now = Date()
+        guard let prev = previous, prev.count == total * 2, let diff = wide, let low = narrow, let out = scattered
+        else {
+            let fresh = SecureBuffer(count: total * 2)
+            let p = fresh.base.assumingMemoryBound(to: UInt16.self)
             var offset = 0
-            for p in planes {
-                for y in 0..<p.height {
-                    (fresh.base + offset + y * p.width).copyMemory(from: p.base + y * p.rowBytes, byteCount: p.width)
+            for plane in planes {
+                for y in 0..<plane.rows {
+                    let row = plane.base + y * plane.rowBytes
+                    for x in 0..<plane.samples { p[offset + y * plane.samples + x] = sample(row, x) }
                 }
-                offset += p.width * p.height
+                offset += plane.samples * plane.rows
             }
             previous = fresh
-            raster = SecureBuffer(count: total)
+            wide = SecureBuffer(count: total * 2)
+            narrow = SecureBuffer(count: total)
             scattered = SecureBuffer(count: total)
             stride = Self.scatterStride(for: total)
+            firstFrame = firstFrame ?? now
             return
         }
 
-        let prevBytes = prev.base.assumingMemoryBound(to: UInt8.self)
-        let d = diff.base.assumingMemoryBound(to: UInt8.self)
+        let p = prev.base.assumingMemoryBound(to: UInt16.self)
+        let d = diff.base.assumingMemoryBound(to: UInt16.self)
+        let mask = UInt16((1 << bits) - 1)
         var changed = 0
         var offset = 0
-        for p in planes {
-            for y in 0..<p.height {
-                let row = (p.base + y * p.rowBytes).assumingMemoryBound(to: UInt8.self)
-                let base = offset + y * p.width
-                for x in 0..<p.width {
-                    let current = row[x]
-                    let delta = current &- prevBytes[base + x]
+        for plane in planes {
+            for y in 0..<plane.rows {
+                let row = plane.base + y * plane.rowBytes
+                let base = offset + y * plane.samples
+                for x in 0..<plane.samples {
+                    let current = sample(row, x)
+                    let delta = (current &- p[base + x]) & mask
                     d[base + x] = delta
-                    prevBytes[base + x] = current
+                    p[base + x] = current
                     changed &+= delta == 0 ? 0 : 1
                 }
             }
-            offset += p.width * p.height
+            offset += plane.samples * plane.rows
+        }
+
+        // Warm-up: let auto-exposure settle, then freeze it.
+        if let start = firstFrame, now.timeIntervalSince(start) < Self.warmUp {
+            diff.wipe()
+            return
+        }
+        if !locked {
+            locked = true
+            lockAdjustments()
         }
         // A repeated frame carries no new noise (and would look like a stuck source).
         guard changed > 0 else {
@@ -158,15 +260,26 @@ public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoD
             diff.wipe()
             return
         }
-        Self.scatter(d, into: out.base.assumingMemoryBound(to: UInt8.self), count: total, step: stride)
+        // Remove each plane's global shift, then emit in scattered order.
+        let l = low.base.assumingMemoryBound(to: UInt8.self)
+        offset = 0
+        for plane in planes {
+            let n = plane.samples * plane.rows
+            Self.removeGlobalShift(d + offset, count: n, bits: bits, into: l + offset)
+            offset += n
+        }
         diff.wipe()
+        Self.scatter(l, into: out.base.assumingMemoryBound(to: UInt8.self), count: total, step: stride)
+        low.wipe()
         ring.append(out.base, count: total)
         out.wipe()
     }
 
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
         guard let base = buffer.baseAddress, buffer.count > 0 else { return }
-        try ring.read(into: base, count: buffer.count, timeout: timeout, stalled: "the camera stopped delivering frames")
+        try ring.read(
+            into: base, count: buffer.count, timeout: timeout,
+            stalled: "\(device.localizedName) stopped delivering frames")
     }
 
     public func discardBuffered() { ring.drain() }

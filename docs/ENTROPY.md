@@ -95,19 +95,23 @@ It then discards the first 4 KiB, measures the raw stream's min-entropy, and run
 
 Throughput is limited by the device. Expect roughly 10–50 KB/s of *extracted* output from a OneRNG, so a 100 MiB key takes about an hour or more.
 
-### Webcam sensor noise
+### Cameras (all connected)
 
-Samples are the frame-to-frame differences of **both** the luma and chroma planes, emitted in a **scattered order** (index k·step mod N, with step coprime to N near N/φ). Every run of samples therefore spans the whole frame, so no extractor block can fall entirely inside a flat, black or blown-out region, and the worst-window estimate reflects the frame as a whole. Exact duplicate frames, which some cameras send in low light, are dropped because they carry no new noise.
+Every camera is its own independent source in the pool: the built-in camera, USB webcams, and an iPhone via **Continuity Camera** (Desk View is excluded because it comes from the same iPhone sensor). For each one:
 
-Each sample is the per-pixel temporal difference of the camera's luma plane between consecutive frames, `(Yₜ − Yₜ₋₁) mod 256`. That cancels the static scene and leaves mostly shot, thermal and read noise. Frames are never stored. Only the difference bytes enter a page-locked ring buffer, and they are wiped as they're consumed. The camera light is on while keys are generated.
+1. **Format:** highest resolution up to 1080p at its highest frame rate (≥ 15 fps), with **10-bit** samples when offered. More resolution would only burn CPU the extractor can't use.
+2. **Warm-up:** frames from the first 1.5 s (auto-exposure converging) are ignored. Exposure, white balance and focus are then **locked** where the camera supports it.
+3. **Samples:** per-sample temporal difference of the luma and chroma planes, `(Pₜ − Pₜ₋₁) mod 2^bits`.
+4. **Shift removal:** each plane's most common difference (a global brightness or white-balance change) is subtracted. Otherwise an exposure nudge makes nearly every sample identical, the classic "too similar data" health-test failure.
+5. **Duplicate frames** (no change at all) are dropped.
+6. **Scattered order:** samples are emitted at index k·step mod N (step coprime to N, near N/φ), so every run spans the whole frame and no extractor block can sit in a flat or clipped region.
+7. Low byte of each processed difference → ring buffer (wiped on read) → estimate → health tests → pool.
 
-Practical notes:
+Frames are never stored, and nothing is hashed. **Tips:** a dim, static scene is noisiest (cameras raise gain). Avoid covering the lens completely: many cameras clamp to black. An iPhone nearby adds a second, independent camera.
 
-- **Point the camera at a dim, static scene** such as a blank wall. With the lens fully covered, many cameras clamp to black, the estimate comes out too low, and PadVault refuses to use the camera.
-- The camera's image processor applies **temporal noise reduction** before macOS sees a frame, which removes some of the very noise being harvested. The entropy estimate measures what's actually left.
-- Neighbouring pixels and consecutive frames are correlated in ways a simple estimator can't fully see. That's why a 2× safety margin is applied and `/dev/random` stays XORed underneath. **A hardware TRNG is stronger; add one if you can.**
-- Camera firmware has to be trusted.
-- macOS asks for camera permission the first time.
+### Microphones and audio inputs (all connected)
+
+Every audio input device is its own source: built-in microphones and **USB/Thunderbolt audio interfaces**. Samples are captured as 32-bit float at the device's native rate and channel count, and the low byte at 16-bit scale is taken from every channel. A 24-bit interface at 96–192 kHz with its input unplugged hisses with thermal noise and is a fast, strong source. Inputs that gate silence to digital zero fail their health test and are dropped automatically.
 
 ## The raw-source pipeline
 

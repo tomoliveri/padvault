@@ -12,6 +12,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Best-effort sources: unavailable or too-weak sensors are skipped with a reported reason.
 - Webcam sampling now uses luma + chroma differences in a frame-spanning scattered order and drops duplicate frames. Previously, raster order let flat image regions fail the worst-window estimate.
 - Live key-generation progress (every 64 KiB) with sources-in-use and skipped list.
+- **All cameras and audio inputs** are used, each as an independent pooled source (built-in, USB, iPhone via Continuity Camera; USB audio interfaces), all channels at native rate.
+- **Camera reliability:** best format (≤ 1080p, highest fps, 10-bit when offered), 1.5 s warm-up, exposure/white-balance/focus lock, per-plane global-shift removal (fixes "too similar data" after exposure changes), duplicate-frame dropping.
 - **Self-healing generation:** a sensor that fails its health test mid-stream is dropped and the pool re-plans from the remaining sources; optional XOR parts are dropped likewise. Previously one failing source aborted the whole key. Drops are reported in the result.
 - Parallel Toeplitz extraction across cores (up to 8 blocks per batch): ~2× faster extraction, so extraction no longer limits camera throughput.
 

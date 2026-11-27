@@ -252,6 +252,28 @@ struct ExtractorTests {
         }
     }
 
+    @Test("Global exposure shift is removed, leaving the noise")
+    func globalShiftRemoval() throws {
+        // A brightness step of +37 on every sample, plus small noise.
+        let noise = try randomBytes(8192)
+        var d = [UInt16](repeating: 0, count: 8192)
+        for i in 0..<8192 { d[i] = UInt16((37 + Int(noise[i] % 3) - 1 + 1024) % 1024) }
+        var out = [UInt8](repeating: 0, count: 8192)
+        d.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                WebcamEntropySource.removeGlobalShift(src.baseAddress!, count: 8192, bits: 10, into: dst.baseAddress!)
+            }
+        }
+        // The shift is gone: the most common output is 0, and only ±2 of noise remains.
+        var counts = [Int](repeating: 0, count: 256)
+        for b in out { counts[Int(b)] += 1 }
+        let modeIsZero = counts.indices.max { counts[$0] < counts[$1] } == 0
+        let allowed: Set<UInt8> = [254, 255, 0, 1, 2]
+        let onlyNoiseLeft = Set(out).isSubset(of: allowed)
+        #expect(modeIsZero)
+        #expect(onlyNoiseLeft)
+    }
+
     @Test("CPU timing jitter produces varying samples")
     func timingJitter() throws {
         let jitter = TimingJitterSource()
