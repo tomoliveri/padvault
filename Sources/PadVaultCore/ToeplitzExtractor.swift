@@ -205,23 +205,33 @@ public final class ExtractedSource: EntropySource {
 /// sizes follow measured throughput, so fast sources do most of the work and a
 /// slow one never stalls the rest. For independent sources the min-entropy of
 /// the concatenation is the sum of the slices' credited min-entropy.
+///
+/// **Self-healing:** if one source fails its continuous health test
+/// mid-stream, the batch being assembled is discarded (the failing chunk never
+/// reaches the extractor), that source is dropped, and the pool is rebuilt
+/// from the remaining sources with a fresh seed. It fails only when the last
+/// source fails.
 public final class PooledExtractedSource: EntropySource {
     public static let targetOutputBits = 1024
 
-    private let inputs: [any EntropySource]
-    public let sliceBytes: [Int]
-    private let extractor: ToeplitzExtractor
-    private let inBuf: SecureBuffer
-    private let outBuf: SecureBuffer
+    public typealias Input = (source: any EntropySource, entropyPerByte: Double, bytesPerSecond: Double)
+
+    private var inputs: [Input]
+    public private(set) var sliceBytes: [Int] = []
+    private var extractor: ToeplitzExtractor
+    private var inBuf: SecureBuffer
+    private var outBuf: SecureBuffer
     private var available = 0
     private var position = 0
-
     private let batch: Int
+    /// Sources dropped mid-stream, with the reason.
+    public private(set) var dropped: [String] = []
 
     public var name: String { "pooled sensors" }
-    public var isPhysical: Bool { inputs.contains { $0.isPhysical } }
+    public var isPhysical: Bool { inputs.contains { $0.source.isPhysical } }
     public var blockBytes: Int { sliceBytes.reduce(0, +) }
     public var outputBytes: Int { extractor.outputBytes }
+    public var sourceCount: Int { inputs.count }
 
     /// Slice sizes (multiples of 8, ≥ 8) for one block from (entropy/byte, bytes/s) pairs.
     public static func slices(for sources: [(entropyPerByte: Double, bytesPerSecond: Double)]) -> [Int] {
@@ -237,39 +247,69 @@ public final class PooledExtractedSource: EntropySource {
         return sizes
     }
 
-    public init(
-        _ sources: [(source: any EntropySource, entropyPerByte: Double, bytesPerSecond: Double)],
-        parallelism: Int = ToeplitzExtractor.defaultParallelism
-    ) throws {
-        batch = max(1, parallelism)
-        inputs = sources.map(\.source)
-        sliceBytes = Self.slices(for: sources.map { ($0.entropyPerByte, $0.bytesPerSecond) })
-        let credited = zip(sliceBytes, sources).reduce(0.0) { $0 + Double($1.0) * $1.1.entropyPerByte }
-        let block = sliceBytes.reduce(0, +)
+    private static func plan(_ inputs: [Input], batch: Int) throws -> (
+        slices: [Int], extractor: ToeplitzExtractor, inBuf: SecureBuffer, outBuf: SecureBuffer
+    ) {
+        let slices = Self.slices(for: inputs.map { ($0.entropyPerByte, $0.bytesPerSecond) })
+        let credited = zip(slices, inputs).reduce(0.0) { $0 + Double($1.0) * $1.1.entropyPerByte }
+        let block = slices.reduce(0, +)
         let out = max(0, (Int(credited.rounded(.down)) - 2 * ToeplitzExtractor.defaultSecurityBits) / 64 * 8)
         let seed = try RawSourcePipeline.systemBytes(ToeplitzExtractor.seedBytes(inputBytes: block, outputBytes: out))
-        extractor = try ToeplitzExtractor(inputBytes: block, outputBytes: out, seed: seed)
-        inBuf = SecureBuffer(count: block * batch)
-        outBuf = SecureBuffer(count: out * batch)
+        let extractor = try ToeplitzExtractor(inputBytes: block, outputBytes: out, seed: seed)
+        return (slices, extractor, SecureBuffer(count: block * batch), SecureBuffer(count: out * batch))
+    }
+
+    public init(_ sources: [Input], parallelism: Int = ToeplitzExtractor.defaultParallelism) throws {
+        precondition(!sources.isEmpty)
+        batch = max(1, parallelism)
+        inputs = sources
+        let p = try Self.plan(sources, batch: batch)
+        sliceBytes = p.slices
+        extractor = p.extractor
+        inBuf = p.inBuf
+        outBuf = p.outBuf
+    }
+
+    private func refill() throws {
+        while true {
+            var offset = 0
+            var failure: (index: Int, error: any Error)?
+            gather: for _ in 0..<batch {
+                for (i, (input, size)) in zip(inputs, sliceBytes).enumerated() {
+                    do {
+                        try input.source.fill(UnsafeMutableRawBufferPointer(start: inBuf.base + offset, count: size))
+                    } catch {
+                        failure = (i, error)
+                        break gather
+                    }
+                    offset += size
+                }
+            }
+            guard let (index, error) = failure else {
+                extractor.extract(blocks: batch, from: inBuf.base, into: outBuf.base)
+                inBuf.wipe()
+                available = extractor.outputBytes * batch
+                position = 0
+                return
+            }
+            // Discard everything gathered for this batch; drop the failing source.
+            inBuf.wipe()
+            guard inputs.count > 1, !(error is CancellationError) else { throw error }
+            dropped.append("\(inputs[index].source.name) dropped during key generation: \(error.localizedDescription)")
+            inputs.remove(at: index)
+            let p = try Self.plan(inputs, batch: batch)
+            sliceBytes = p.slices
+            extractor = p.extractor
+            inBuf = p.inBuf
+            outBuf = p.outBuf
+        }
     }
 
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
         guard let base = buffer.baseAddress else { return }
         var done = 0
         while done < buffer.count {
-            if position == available {
-                var offset = 0
-                for _ in 0..<batch {
-                    for (source, size) in zip(inputs, sliceBytes) {
-                        try source.fill(UnsafeMutableRawBufferPointer(start: inBuf.base + offset, count: size))
-                        offset += size
-                    }
-                }
-                extractor.extract(blocks: batch, from: inBuf.base, into: outBuf.base)
-                inBuf.wipe()
-                available = extractor.outputBytes * batch
-                position = 0
-            }
+            if position == available { try refill() }
             let n = min(available - position, buffer.count - done)
             (base + done).copyMemory(from: outBuf.base + position, byteCount: n)
             position += n

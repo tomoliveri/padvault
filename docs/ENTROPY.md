@@ -30,6 +30,15 @@ XORing several sources needs each one to supply the *whole* key, so the slowest 
 - For independent sources the min-entropy of the concatenation is the **sum** of the slices' credited min-entropy, so output = credited − 128 bits per block.
 - Trade-off: XOR is secure if *any* one input is good; pooling needs the *sum* of the estimates to be right. That's why estimates are conservative and `/dev/random` stays XORed underneath. A hardware TRNG stays a separate XOR input, so it never depends on the sensors' estimates.
 
+## When a source fails mid-generation
+
+Continuous health tests run on every raw chunk *before* it reaches the extractor, so a failing chunk is never used. What happens next:
+
+- **Inside the sensor pool:** the batch being assembled is discarded, the failing sensor is dropped, and the pool is re-planned from the remaining sensors with a fresh seed. Generation continues. The pool fails only when its last sensor fails.
+- **Across XORed parts** (sensor pool, hardware TRNG, `/dev/random`): a failed *optional* part is dropped and the chunk is regenerated from the rest, as long as a physical part remains. XOR can never be weaker than its remaining inputs. A pinned TRNG and the `/dev/random` safety net are required parts: if one fails, generation stops.
+- Every drop is listed in the create / re-key result.
+- Thresholds are **not** relaxed. A failed test means that source really produced low-entropy data at that moment (for example a microphone gating silence), so its bytes are excluded rather than credited.
+
 ## Entropy estimation (all raw sources)
 
 - 128 KB sample (1 MB for the camera). The credited value comes from the **worst** 4 KB window's most-common-value estimate (or the whole sample's, if lower). Drifting sources like CPU jitter are credited by their worst stretch.

@@ -150,6 +150,7 @@ public final class VaultService: @unchecked Sendable {
                 destination: req.keyDestination, padLength: padLength,
                 entropy: entropy, progress: progress)
             keyCreated = true
+            notes += entropy.runtimeNotes
             let pad = try req.keyDestination.material().openReader()
             switch req.contents {
             case let .folder(dir):
@@ -290,6 +291,7 @@ public final class VaultService: @unchecked Sendable {
             newKeyID = try KeyGenerator.generate(
                 destination: tempKeys, padLength: padLength,
                 entropy: entropy, progress: progress)
+            notes += entropy.runtimeNotes
             let tar = try Tar.startCreate(directory: mount)
             do {
                 try engine.encrypt(

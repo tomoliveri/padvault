@@ -282,6 +282,48 @@ struct ExtractorTests {
         #expect(abs(HealthTests.monobitZ(ones: ones, bits: 8192)) < HealthTests.zLimit)
     }
 
+    @Test("A pooled source failing mid-stream is dropped and the pool carries on")
+    func poolSelfHeals() throws {
+        let good = try DeviceEntropySource(path: "/dev/random", isPhysical: true)
+        let pool = try PooledExtractedSource(
+            [(try FlakySource(failAfter: 40_000), 0.5, 100_000), (good, 0.5, 100_000)], parallelism: 2)
+        var out = [UInt8](repeating: 0, count: 64 * 1024)
+        try out.withUnsafeMutableBytes { try pool.fill($0) }
+        let droppedOne = pool.dropped.count == 1 && pool.sourceCount == 1
+        let namesFlaky = pool.dropped.first?.hasPrefix("flaky dropped") ?? false
+        #expect(droppedOne)
+        #expect(namesFlaky)
+    }
+
+    @Test("The pool still fails when its last source fails")
+    func poolLastSourceFails() throws {
+        let pool = try PooledExtractedSource([(try FlakySource(failAfter: 10_000), 0.5, 100_000)], parallelism: 1)
+        var out = [UInt8](repeating: 0, count: 64 * 1024)
+        #expect(throws: PadVaultError.self) { try drain(pool, bytes: 64 * 1024) }
+    }
+
+    @Test("XOR drops a failed optional part but never the last physical one or a required one")
+    func resilientXOR() throws {
+        let good = try DeviceEntropySource(path: "/dev/random", isPhysical: true)
+        let mix = XORMixSource(parts: [.init(try FlakySource(failAfter: 8192), required: false), .init(good, required: false)])
+        var out = [UInt8](repeating: 0, count: 32 * 1024)
+        try out.withUnsafeMutableBytes { try mix.fill($0) }
+        let droppedOne = mix.dropped.count == 1
+        #expect(droppedOne)
+
+        let strict = XORMixSource(parts: [
+            .init(try FlakySource(failAfter: 8192), required: true),
+            .init(try DeviceEntropySource(path: "/dev/random", isPhysical: true), required: false),
+        ])
+        #expect(throws: PadVaultError.self) { try drain(strict, bytes: 64 * 1024) }
+
+        let lastPhysical = XORMixSource(parts: [
+            .init(try FlakySource(failAfter: 8192), required: false),
+            .init(try DeviceEntropySource(path: "/dev/random", isPhysical: false), required: true),
+        ])
+        #expect(throws: PadVaultError.self) { try drain(lastPhysical, bytes: 64 * 1024) }
+    }
+
     @Test("Best-effort pooling: weak optional sources are skipped, required ones are fatal")
     func assembly() throws {
         func working(_ name: String) -> EntropyConfiguration.Candidate {
@@ -329,4 +371,29 @@ final class WeakSource: EntropySource {
             buffer[i] = position % 32 == 0 ? r[i] : 0
         }
     }
+}
+
+/// Delivers random bytes, then fails like a tripped health test.
+final class FlakySource: EntropySource {
+    let name = "flaky"
+    let isPhysical = true
+    private let random: DeviceEntropySource
+    private var remaining: Int
+    init(failAfter bytes: Int) throws {
+        random = try DeviceEntropySource(path: "/dev/random", isPhysical: false)
+        remaining = bytes
+    }
+    func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
+        guard remaining >= buffer.count else {
+            throw PadVaultError.entropyFailure("flaky: adaptive proportion test failed")
+        }
+        remaining -= buffer.count
+        try random.fill(buffer)
+    }
+}
+
+/// Pulls `bytes` from a source and discards them.
+func drain(_ source: any EntropySource, bytes: Int) throws {
+    var buffer = [UInt8](repeating: 0, count: bytes)
+    try buffer.withUnsafeMutableBytes { try source.fill($0) }
 }

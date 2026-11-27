@@ -204,26 +204,64 @@ public final class HealthTestedSource: EntropySource {
 /// information-theoretically secure, and a faulty or back-doored device can't
 /// make it weaker than the others.
 public final class XORMixSource: EntropySource {
-    private let sources: [any EntropySource]
+    public struct Part {
+        public let source: any EntropySource
+        /// A required part aborts on failure. An optional part is dropped, and
+        /// the rest carry on, as long as a physical part remains.
+        public let required: Bool
+        public init(_ source: any EntropySource, required: Bool) {
+            self.source = source
+            self.required = required
+        }
+    }
+
+    private var parts: [Part]
     private var scratch = SecureBuffer(count: OTPEngine.chunkSize)
+    /// Parts dropped mid-stream, with the reason.
+    public private(set) var dropped: [String] = []
 
     public init(_ sources: [any EntropySource]) {
         precondition(!sources.isEmpty)
-        self.sources = sources
+        parts = sources.map { Part($0, required: true) }
     }
 
-    public var name: String { sources.map(\.name).joined(separator: " ⊕ ") }
-    public var isPhysical: Bool { sources.contains { $0.isPhysical } }
+    public init(parts: [Part]) {
+        precondition(!parts.isEmpty)
+        self.parts = parts
+    }
 
+    public var name: String { parts.map(\.source.name).joined(separator: " ⊕ ") }
+    public var isPhysical: Bool { parts.contains { $0.source.isPhysical } }
+
+    /// XOR can never be weaker than its remaining inputs, so dropping a failed
+    /// optional part is safe. Bytes already produced already contained it.
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
         guard let base = buffer.baseAddress, buffer.count > 0 else { return }
-        try sources[0].fill(buffer)
         if scratch.count < buffer.count { scratch = SecureBuffer(count: buffer.count) }
-        for s in sources.dropFirst() {
-            try s.fill(UnsafeMutableRawBufferPointer(start: scratch.base, count: buffer.count))
-            RawIO.xorInPlace(base, scratch.base, count: buffer.count)
+        while true {
+            base.initializeMemory(as: UInt8.self, repeating: 0, count: buffer.count)
+            var failure: (index: Int, error: any Error)?
+            for (i, part) in parts.enumerated() {
+                do {
+                    try part.source.fill(UnsafeMutableRawBufferPointer(start: scratch.base, count: buffer.count))
+                } catch {
+                    failure = (i, error)
+                    break
+                }
+                RawIO.xorInPlace(base, scratch.base, count: buffer.count)
+            }
+            scratch.wipe(buffer.count)
+            guard let (index, error) = failure else { return }
+            let part = parts[index]
+            let remainingPhysical = parts.enumerated().contains { $0.offset != index && $0.element.source.isPhysical }
+            guard !part.required, remainingPhysical, !(error is CancellationError) else {
+                _ = memset_s(base, buffer.count, 0, buffer.count)
+                throw error
+            }
+            dropped.append("\(part.source.name) dropped during key generation: \(error.localizedDescription)")
+            parts.remove(at: index)
+            // Retry this chunk from scratch with the remaining parts.
         }
-        scratch.wipe(buffer.count)
     }
 }
 
@@ -236,12 +274,21 @@ public final class EntropyPipeline: EntropySource {
 
     fileprivate let label: String?
 
-    init(output: any EntropySource, monitors: [HealthTestedSource], skipped: [String] = [], label: String? = nil) {
+    fileprivate let runtime: [() -> [String]]
+
+    init(
+        output: any EntropySource, monitors: [HealthTestedSource], skipped: [String] = [], label: String? = nil,
+        runtime: [() -> [String]] = []
+    ) {
         self.output = output
         self.monitors = monitors
         self.skipped = skipped
         self.label = label
+        self.runtime = runtime
     }
+
+    /// Sources dropped *during* generation (after a mid-stream health failure).
+    public var runtimeNotes: [String] { runtime.flatMap { $0() } }
 
     /// Human-readable list of the sources in use, plus any that were skipped.
     public var name: String {
@@ -338,7 +385,8 @@ public enum RawSourcePipeline {
             label = inputs.map(\.name).joined(separator: " + ")
         }
         let outMonitor = try HealthTestedSource(extracted, label: "\(label) [extracted]", startupBytes: 16 * 1024)
-        return EntropyPipeline(output: outMonitor, monitors: inputs.map(\.monitor) + [outMonitor])
+        let runtime: [() -> [String]] = (extracted as? PooledExtractedSource).map { pool in [{ pool.dropped }] } ?? []
+        return EntropyPipeline(output: outMonitor, monitors: inputs.map(\.monitor) + [outMonitor], runtime: runtime)
     }
 
     /// Extractor seeds come from `/dev/random`: independent of the device, and
@@ -548,11 +596,13 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
         _ candidates: [Candidate], safetyNet: [EntropyPipeline], allowComputational: Bool
     ) throws -> EntropyPipeline {
         var parts: [EntropyPipeline] = []
+        var required: [Bool] = []
         var skipped: [String] = []
         for c in candidates {
             do {
                 let p = try c.build()
                 parts.append(p)
+                required.append(c.required)
                 skipped += p.skipped
             } catch {
                 if c.required { throw error }
@@ -565,10 +615,20 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
                     + (skipped.isEmpty ? "None is enabled." : skipped.joined(separator: " · ")))
         }
         parts += safetyNet
+        required += safetyNet.map { _ in true }  // the safety net is never silently dropped
         guard let first = parts.first else { throw PadVaultError.invalidRequest("Select at least one entropy source.") }
-        let output: any EntropySource = parts.count == 1 ? first : XORMixSource(parts)
         let label = parts.map { $0.label ?? $0.output.name }.joined(separator: " ⊕ ")
-        return EntropyPipeline(output: output, monitors: parts.flatMap(\.monitors), skipped: skipped, label: label)
+        var runtime = parts.flatMap(\.runtime)
+        let output: any EntropySource
+        if parts.count == 1 {
+            output = first
+        } else {
+            let mix = XORMixSource(parts: zip(parts, required).map { XORMixSource.Part($0, required: $1) })
+            runtime.append { mix.dropped }
+            output = mix
+        }
+        return EntropyPipeline(
+            output: output, monitors: parts.flatMap(\.monitors), skipped: skipped, label: label, runtime: runtime)
     }
 
     /// Measures each enabled sensor, skips the unavailable or too-weak ones,
@@ -603,7 +663,8 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
         }
         let pooled = try RawSourcePipeline.pool(measured)
         let label = measured.map(\.name).joined(separator: " + ")
-        return EntropyPipeline(output: pooled, monitors: pooled.monitors, skipped: skipped, label: label)
+        return EntropyPipeline(
+            output: pooled, monitors: pooled.monitors, skipped: skipped, label: label, runtime: pooled.runtime)
     }
 
     /// Candidate TRNG device nodes (`/dev/cu.*`, excluding Bluetooth/debug ports).
