@@ -1,0 +1,24 @@
+name: Bug report
+description: Something doesn't work (NOT for security vulnerabilities — see SECURITY.md)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Never attach vaults, keys, shares or decrypted files.** For vulnerabilities use private reporting (Security tab)."
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: Steps to reproduce and what you expected }
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes: { label: PadVault version / commit }
+    validations: { required: true }
+  - type: input
+    id: macos
+    attributes: { label: macOS version and Mac model }
+    validations: { required: true }
+  - type: dropdown
+    id: entropy
+    attributes:
+      label: Entropy source
+      options: [System /dev/random, Hardware TRNG, Hardware TRNG ⊕ System]

@@ -1,0 +1,24 @@
+# SwiftPM / Xcode
+.build/
+build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+Package.resolved
+
+# macOS
+.DS_Store
+._*
+
+# Never commit vaults, keys or shares — not even test ones.
+*.otp
+*.key
+*.padvault-new
+key-ledger.jsonl
+session.json
+
+# Secrets
+.env
+.env.*
+*.env

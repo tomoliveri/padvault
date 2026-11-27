@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  PadVault is intentionally NOT sandboxed: it must run diskutil/hdiutil/tar,
+  open /dev/random and USB serial TRNG devices, and write keys to arbitrary
+  removable volumes. It ships with the Hardened Runtime and needs no
+  runtime exceptions. Distribute via Developer ID + notarization.
+-->
+<plist version="1.0">
+<dict/>
+</plist>
