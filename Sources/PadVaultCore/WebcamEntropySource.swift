@@ -6,8 +6,10 @@ public import Foundation
 
 /// Raw image-sensor noise from the default camera: PadVault's default physical source.
 ///
-/// Each sample is the per-pixel *temporal difference* of the luma plane
-/// between consecutive frames, `(Y_t − Y_{t−1}) mod 256`. That cancels the
+/// Each sample is the per-pixel *temporal difference* of the luma and chroma
+/// planes between consecutive frames, `(P_t − P_{t−1}) mod 256`, emitted in a
+/// **scattered order** that spreads every run of samples across the whole frame,
+/// so no extractor block can sit entirely in a flat or clipped region. That cancels the
 /// static scene and leaves mostly shot, thermal and read noise. These raw
 /// samples are biased and correlated, so they go through `RawSourcePipeline`:
 /// a min-entropy estimate with a 2× safety margin, health tests, then the
@@ -27,18 +29,23 @@ public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoD
 {
     /// Upper bound credited per difference byte before measurement and margin.
     public static let claimedEntropyPerByte = 1.0
-    /// Bytes drawn for the start-up entropy estimate (cheap at camera data rates).
-    public static let estimationBytes = 1 << 20
+    /// Bytes drawn for the start-up entropy estimate: several frames' worth,
+    /// cheap at camera data rates.
+    public static let estimationBytes = 4 << 20
 
     public let name = "Webcam sensor noise"
     public let isPhysical = true
 
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "padvault.webcam-entropy")
-    private let ring = SampleRing(capacity: 16 << 20)
-    private var previous: SecureBuffer?  // touched only on `queue`
-    private var differences: SecureBuffer?  // touched only on `queue`
+    private let ring = SampleRing(capacity: 32 << 20)
     private let timeout: TimeInterval
+    // Touched only on `queue`:
+    private var previous: SecureBuffer?
+    private var raster: SecureBuffer?
+    private var scattered: SecureBuffer?
+    private var stride = 1
+    public private(set) var droppedDuplicateFrames = 0
 
     public init(timeout: TimeInterval = 10) throws {
         self.timeout = timeout
@@ -69,6 +76,26 @@ public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoD
         session.stopRunning()
     }
 
+    /// A step coprime to `n` near n/φ, so i·step mod n visits every index once
+    /// and consecutive samples land far apart in the frame.
+    static func scatterStride(for n: Int) -> Int {
+        guard n > 2 else { return 1 }
+        func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
+        var step = Int(Double(n) * 0.6180339887)
+        while gcd(step, n) != 1 { step += 1 }
+        return step
+    }
+
+    /// Visits `source[0..<n]` in scattered order: out[k] = source[(k·step) mod n].
+    static func scatter(_ source: UnsafePointer<UInt8>, into out: UnsafeMutablePointer<UInt8>, count n: Int, step: Int) {
+        var index = 0
+        for k in 0..<n {
+            out[k] = source[index]
+            index += step
+            if index >= n { index -= n }
+        }
+    }
+
     public func captureOutput(
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
@@ -76,33 +103,65 @@ public final class WebcamEntropySource: NSObject, EntropySource, AVCaptureVideoD
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return }
-        let width = CVPixelBufferGetWidthOfPlane(pb, 0)
-        let height = CVPixelBufferGetHeightOfPlane(pb, 0)
-        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-        let pixels = width * height
 
-        guard let prev = previous, prev.count == pixels, let diff = differences else {
-            let fresh = SecureBuffer(count: pixels)
-            for y in 0..<height { (fresh.base + y * width).copyMemory(from: base + y * rowBytes, byteCount: width) }
+        // Both planes: luma (Y) and interleaved chroma (CbCr) carry independent sensor noise.
+        var planes: [(base: UnsafeMutableRawPointer, width: Int, height: Int, rowBytes: Int)] = []
+        for plane in 0..<CVPixelBufferGetPlaneCount(pb) {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, plane) else { return }
+            let bytesPerPixel = plane == 0 ? 1 : 2
+            planes.append(
+                (
+                    base, CVPixelBufferGetWidthOfPlane(pb, plane) * bytesPerPixel,
+                    CVPixelBufferGetHeightOfPlane(pb, plane), CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                ))
+        }
+        let total = planes.reduce(0) { $0 + $1.width * $1.height }
+        guard total > 0 else { return }
+
+        guard let prev = previous, prev.count == total, let diff = raster, let out = scattered else {
+            let fresh = SecureBuffer(count: total)
+            var offset = 0
+            for p in planes {
+                for y in 0..<p.height {
+                    (fresh.base + offset + y * p.width).copyMemory(from: p.base + y * p.rowBytes, byteCount: p.width)
+                }
+                offset += p.width * p.height
+            }
             previous = fresh
-            differences = SecureBuffer(count: pixels)
+            raster = SecureBuffer(count: total)
+            scattered = SecureBuffer(count: total)
+            stride = Self.scatterStride(for: total)
             return
         }
+
         let prevBytes = prev.base.assumingMemoryBound(to: UInt8.self)
-        let out = diff.base.assumingMemoryBound(to: UInt8.self)
-        for y in 0..<height {
-            let row = (base + y * rowBytes).assumingMemoryBound(to: UInt8.self)
-            let prevRow = prevBytes + y * width
-            let outRow = out + y * width
-            for x in 0..<width {
-                let current = row[x]
-                outRow[x] = current &- prevRow[x]
-                prevRow[x] = current
+        let d = diff.base.assumingMemoryBound(to: UInt8.self)
+        var changed = 0
+        var offset = 0
+        for p in planes {
+            for y in 0..<p.height {
+                let row = (p.base + y * p.rowBytes).assumingMemoryBound(to: UInt8.self)
+                let base = offset + y * p.width
+                for x in 0..<p.width {
+                    let current = row[x]
+                    let delta = current &- prevBytes[base + x]
+                    d[base + x] = delta
+                    prevBytes[base + x] = current
+                    changed &+= delta == 0 ? 0 : 1
+                }
             }
+            offset += p.width * p.height
         }
-        ring.append(diff.base, count: pixels)
+        // A repeated frame carries no new noise (and would look like a stuck source).
+        guard changed > 0 else {
+            droppedDuplicateFrames += 1
+            diff.wipe()
+            return
+        }
+        Self.scatter(d, into: out.base.assumingMemoryBound(to: UInt8.self), count: total, step: stride)
         diff.wipe()
+        ring.append(out.base, count: total)
+        out.wipe()
     }
 
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {

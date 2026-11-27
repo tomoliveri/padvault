@@ -40,6 +40,7 @@ Native macOS SwiftUI app (SwiftPM, no Xcode project) for One-Time Pad vaults: a 
 - Laptop has only the Command Line Tools (macOS 27 SDK): SwiftUI's `@State` macro plugin is missing, so views use `@ViewState` (typealias in `Views/Pickers.swift`).
 - With the CLT, `plugin for module 'TestingMacros' not found` often **masks a real compile error** in the tests. Run `swift test 2>&1 | grep error: | grep -v TestingMacros` to find it. `make test` builds in a fresh scratch dir (`.build/tests`).
 - An apostrophe inside an `#expect(..., "comment")` string crashed the CLT macro plugin for the whole file. Keep comment strings plain.
+- Some test shapes (an apostrophe in an `#expect` comment, arithmetic or heavy loops inside parameterized `@Test(arguments:)`) crash the CLT macro plugin, and the crash reports as "plugin not found" errors in *other* files. Bisect by removing the newest test. Keep `#expect` arguments simple: compute into a `let` first.
 - Inside `#expect(...)`, use closures rather than key paths with rethrowing functions (`allSatisfy { $0.passed }`, not `allSatisfy(\.passed)`), or the macro reports an unhandled throw.
 - Debug builds run the Toeplitz extractor about 100× slower. Keep test volumes small, and never call `tcdrain` on serial devices (it hangs on ptys used to emulate a OneRNG in tests).
 - `WebcamEntropySource` needs camera permission (`NSCameraUsageDescription` + `com.apple.security.device.camera`). Tests never open the camera.

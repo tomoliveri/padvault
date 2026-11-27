@@ -10,6 +10,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - **Adaptive extractor block size** (1–64 KB): weak-but-real sources are used down to 0.01 bits/byte (previously 0.25).
 - Worst-window min-entropy estimation for drifting sources.
 - Best-effort sources: unavailable or too-weak sensors are skipped with a reported reason.
+- Webcam sampling now uses luma + chroma differences in a frame-spanning scattered order and drops duplicate frames. Previously, raster order let flat image regions fail the worst-window estimate.
+- Live key-generation progress (every 64 KiB) with sources-in-use and skipped list.
 
 ### Changed
 - Default empty-vault capacity lowered to 16 MB, since key generation is entropy-limited.

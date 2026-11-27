@@ -82,6 +82,8 @@ Throughput is limited by the device. Expect roughly 10–50 KB/s of *extracted* 
 
 ### Webcam sensor noise
 
+Samples are the frame-to-frame differences of **both** the luma and chroma planes, emitted in a **scattered order** (index k·step mod N, with step coprime to N near N/φ). Every run of samples therefore spans the whole frame, so no extractor block can fall entirely inside a flat, black or blown-out region, and the worst-window estimate reflects the frame as a whole. Exact duplicate frames, which some cameras send in low light, are dropped because they carry no new noise.
+
 Each sample is the per-pixel temporal difference of the camera's luma plane between consecutive frames, `(Yₜ − Yₜ₋₁) mod 256`. That cancels the static scene and leaves mostly shot, thermal and read noise. Frames are never stored. Only the difference bytes enter a page-locked ring buffer, and they are wiped as they're consumed. The camera light is on while keys are generated.
 
 Practical notes:

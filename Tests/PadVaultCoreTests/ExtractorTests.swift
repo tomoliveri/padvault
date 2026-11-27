@@ -208,6 +208,33 @@ struct ExtractorTests {
         #expect(abs(HealthTests.monobitZ(ones: ones, bits: 8192)) < HealthTests.zLimit)
     }
 
+    @Test("Webcam scatter order is a permutation that spreads samples across the frame")
+    func webcamScatter() {
+        for n in [1_382_400, 3_110_400, 1000] {
+            let step = WebcamEntropySource.scatterStride(for: n)
+            var source = [UInt8](repeating: 0, count: n)
+            for i in 0..<n { source[i] = UInt8(truncatingIfNeeded: i) }
+            var out = [UInt8](repeating: 0, count: n)
+            source.withUnsafeBufferPointer { src in
+                out.withUnsafeMutableBufferPointer { dst in
+                    WebcamEntropySource.scatter(src.baseAddress!, into: dst.baseAddress!, count: n, step: step)
+                }
+            }
+            var visited = Set<Int>()
+            var index = 0
+            for _ in 0..<n {
+                visited.insert(index)
+                index = (index + step) % n
+            }
+            let isPermutation = visited.count == n
+            let sameMultiset = out.sorted() == source.sorted()
+            let spread = step > n / 2
+            #expect(isPermutation)
+            #expect(sameMultiset)
+            #expect(spread)
+        }
+    }
+
     @Test("CPU timing jitter produces varying samples")
     func timingJitter() throws {
         let jitter = TimingJitterSource()
