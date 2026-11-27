@@ -229,18 +229,26 @@ public final class XORMixSource: EntropySource {
 
 /// A fully assembled source, plus the health monitors inside it (for reporting).
 public final class EntropyPipeline: EntropySource {
-    private let output: any EntropySource
+    fileprivate let output: any EntropySource
     public let monitors: [HealthTestedSource]
     /// Optional sources that were unavailable or too weak, with the reason.
     public let skipped: [String]
 
-    init(output: any EntropySource, monitors: [HealthTestedSource], skipped: [String] = []) {
+    fileprivate let label: String?
+
+    init(output: any EntropySource, monitors: [HealthTestedSource], skipped: [String] = [], label: String? = nil) {
         self.output = output
         self.monitors = monitors
         self.skipped = skipped
+        self.label = label
     }
 
-    public var name: String { output.name }
+    /// Human-readable list of the sources in use, plus any that were skipped.
+    public var name: String {
+        let base = label ?? output.name
+        let names = skipped.compactMap { $0.components(separatedBy: " skipped").first }
+        return names.isEmpty ? base : "\(base) (skipped: \(names.joined(separator: ", ")))"
+    }
     public var isPhysical: Bool { output.isPhysical }
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws { try output.fill(buffer) }
     public var reports: [EntropyReport] { monitors.compactMap(\.lastReport) }
@@ -528,7 +536,7 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
         var safetyNet: [EntropyPipeline] = []
         if useSystem {
             let m = try HealthTestedSource(DeviceEntropySource(path: Self.systemDevicePath, isPhysical: false))
-            safetyNet.append(EntropyPipeline(output: m, monitors: [m]))
+            safetyNet.append(EntropyPipeline(output: m, monitors: [m], label: "/dev/random safety net"))
         }
         return try Self.assemble(candidates, safetyNet: safetyNet, allowComputational: allowComputational)
     }
@@ -559,7 +567,8 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
         parts += safetyNet
         guard let first = parts.first else { throw PadVaultError.invalidRequest("Select at least one entropy source.") }
         let output: any EntropySource = parts.count == 1 ? first : XORMixSource(parts)
-        return EntropyPipeline(output: output, monitors: parts.flatMap(\.monitors), skipped: skipped)
+        let label = parts.map { $0.label ?? $0.output.name }.joined(separator: " ⊕ ")
+        return EntropyPipeline(output: output, monitors: parts.flatMap(\.monitors), skipped: skipped, label: label)
     }
 
     /// Measures each enabled sensor, skips the unavailable or too-weak ones,
@@ -593,7 +602,8 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
             throw PadVaultError.entropyFailure(skipped.joined(separator: " · "))
         }
         let pooled = try RawSourcePipeline.pool(measured)
-        return EntropyPipeline(output: pooled, monitors: pooled.monitors, skipped: skipped)
+        let label = measured.map(\.name).joined(separator: " + ")
+        return EntropyPipeline(output: pooled, monitors: pooled.monitors, skipped: skipped, label: label)
     }
 
     /// Candidate TRNG device nodes (`/dev/cu.*`, excluding Bluetooth/debug ports).

@@ -259,16 +259,28 @@ public enum KeyGenerator {
         var entropyBytes: UInt64 = 0
         var written: UInt64 = 0
 
+        // Entropy can be slow (tens of KB/s from sensors), so draw it in small
+        // pieces: progress stays live and Cancel responds within a second or so.
+        let phase = "Generating key from \(entropy.name)"
+        func draw(into buffer: SecureBuffer, count n: Int) throws {
+            var done = 0
+            while done < n {
+                try Task.checkCancellation()
+                let piece = min(64 * 1024, n - done)
+                try entropy.fill(UnsafeMutableRawBufferPointer(start: buffer.base + done, count: piece))
+                done += piece
+                entropyBytes += UInt64(piece)
+                progress?(ProgressUpdate(phase: phase, completed: entropyBytes, total: total))
+            }
+        }
+        progress?(ProgressUpdate(phase: phase, completed: 0, total: total))
+
         while written < padLength {
             try Task.checkCancellation()
             let n = Int(min(UInt64(chunk), padLength - written))
-            try entropy.fill(UnsafeMutableRawBufferPointer(start: secret.base, count: n))
-            entropyBytes += UInt64(n)
+            try draw(into: secret, count: n)
             if let splitter {
-                for c in coeffs {
-                    try entropy.fill(UnsafeMutableRawBufferPointer(start: c.base, count: n))
-                    entropyBytes += UInt64(n)
-                }
+                for c in coeffs { try draw(into: c, count: n) }
                 splitter.split(
                     secret: secret.base, coefficients: coeffs.map { UnsafeRawPointer($0.base) },
                     count: n, outputs: outs.map(\.base))
@@ -277,7 +289,6 @@ public enum KeyGenerator {
                 try RawIO.writeFully(handles[0].fileDescriptor, from: secret.base, count: n)
             }
             written += UInt64(n)
-            progress?(ProgressUpdate(phase: "Generating key from \(entropy.name)", completed: entropyBytes, total: total))
         }
         secret.wipe()
         coeffs.forEach { $0.wipe() }

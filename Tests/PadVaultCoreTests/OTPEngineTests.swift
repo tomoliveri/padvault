@@ -191,4 +191,23 @@ struct OTPEngineTests {
         #expect(VaultService.autoCapacity(forPayload: 100 * mib) == 125 * mib)
         #expect(VaultService.autoCapacity(forPayload: 1) % mib == 0)
     }
+
+    @Test("Key generation reports progress in small steps, not per 4 MiB chunk")
+    func fineGrainedProgress() throws {
+        let dir = try TempDir()
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [UInt64] = []
+            func add(_ v: UInt64) { lock.lock(); values.append(v); lock.unlock() }
+            var all: [UInt64] { lock.lock(); defer { lock.unlock() }; return values }
+        }
+        let counter = Counter()
+        _ = try KeyGenerator.generate(
+            destination: .keyFile(dir.file("k.key")), padLength: 640 * 1024, entropy: systemEntropy()
+        ) { counter.add($0.completed) }
+        let updates = counter.all
+        #expect(updates.first == 0)
+        #expect(updates.count >= 11)
+        #expect(updates.last == 640 * 1024)
+    }
 }

@@ -136,6 +136,11 @@ public final class VaultService: @unchecked Sendable {
         for f in req.keyDestination.files { try checkFreeSpace(f, UInt64(KeyFileHeader.size) + padLength) }
 
         var notes = notesFor(entropy: entropyConfig, vault: req.vaultURL, keys: req.keyDestination.files)
+        progress(
+            ProgressUpdate(
+                phase:
+                    "Measuring entropy sources (\(entropyConfig.title)). This takes a few seconds and may ask for camera or microphone access.",
+                completed: 0, total: 0))
         let entropy = try entropyConfig.makeSource(allowComputational: allowComputationalEntropyForTesting)
         notes += entropy.skipped
         let engine = OTPEngine(ledger: ledger)
@@ -273,6 +278,11 @@ public final class VaultService: @unchecked Sendable {
 
         var notes = notesFor(entropy: entropyConfig, vault: s.vaultURL, keys: req.destination.files)
         let engine = OTPEngine(ledger: ledger)
+        progress(
+            ProgressUpdate(
+                phase:
+                    "Measuring entropy sources (\(entropyConfig.title)). This takes a few seconds and may ask for camera or microphone access.",
+                completed: 0, total: 0))
         let entropy = try entropyConfig.makeSource(allowComputational: allowComputationalEntropyForTesting)
         notes += entropy.skipped
         let newKeyID: KeyID

@@ -254,6 +254,7 @@ struct ExtractorTests {
         let pooled = try EntropyConfiguration.assemble(
             [failing("Webcam"), working("Microphone"), working("CPU jitter")], safetyNet: [], allowComputational: false)
         #expect(pooled.skipped.count == 1 && pooled.skipped[0].hasPrefix("Webcam skipped"))
+        #expect(pooled.name.contains("skipped: Webcam"))
         #expect(pooled.monitors.count == 2)
         var out = [UInt8](repeating: 0, count: 64)
         try out.withUnsafeMutableBytes { try pooled.fill($0) }
