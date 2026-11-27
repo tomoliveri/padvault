@@ -47,6 +47,23 @@ struct ExtractorTests {
         }
     }
 
+    @Test("Parallel batch extraction is bit-identical to extracting blocks one by one")
+    func parallelMatchesSerial() throws {
+        let seed = try randomBytes(ToeplitzExtractor.seedBytes(inputBytes: 512, outputBytes: 104))
+        let ext = try ToeplitzExtractor(inputBytes: 512, outputBytes: 104, seed: seed)
+        let input = try randomBytes(512 * 8)
+        var parallel = [UInt8](repeating: 0, count: 104 * 8)
+        var serial = [UInt8](repeating: 0, count: 104 * 8)
+        input.withUnsafeBytes { i in
+            parallel.withUnsafeMutableBytes { ext.extract(blocks: 8, from: i.baseAddress!, into: $0.baseAddress!) }
+            serial.withUnsafeMutableBytes { o in
+                for b in 0..<8 { ext.extract(i.baseAddress! + b * 512, into: o.baseAddress! + b * 104) }
+            }
+        }
+        let same = parallel == serial
+        #expect(same)
+    }
+
     @Test("Extraction is linear over GF(2): E(a ⊕ b) = E(a) ⊕ E(b)")
     func linear() throws {
         let seed = try randomBytes(ToeplitzExtractor.seedBytes(inputBytes: 512, outputBytes: 128))

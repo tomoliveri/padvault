@@ -12,6 +12,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - Best-effort sources: unavailable or too-weak sensors are skipped with a reported reason.
 - Webcam sampling now uses luma + chroma differences in a frame-spanning scattered order and drops duplicate frames. Previously, raster order let flat image regions fail the worst-window estimate.
 - Live key-generation progress (every 64 KiB) with sources-in-use and skipped list.
+- Parallel Toeplitz extraction across cores (up to 8 blocks per batch): ~2× faster extraction, so extraction no longer limits camera throughput.
 
 ### Changed
 - Default empty-vault capacity lowered to 16 MB, since key generation is entropy-limited.

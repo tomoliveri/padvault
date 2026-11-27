@@ -37,14 +37,20 @@ XORing several sources needs each one to supply the *whole* key, so the slowest 
 - The floor is **0.01 bits/byte**. Below that a source is skipped. Weak sources aren't rejected above the floor, because the extractor's block size grows (to 64 KB) instead.
 - Health tests on the raw stream are tuned to the credited rate, and each 1 MiB window's estimate must stay at or above it.
 
-## Measured on this project's development Mac (Apple silicon, release build)
+## Parallelism, and where it can't help
+
+- **Extraction is parallel.** Each refill gathers one block per core (up to 8) and extracts them concurrently. Blocks are independent and the seed table is read-only, so the output is bit-identical to serial extraction (tested).
+- **Entropy collection is not.** Parallel processing can't create entropy. Spreading a fixed amount of noise over more output bytes is just a pseudo-random generator. Multi-threaded CPU-jitter sampling was tried and rejected: concurrent threads produced regular bursts that the health tests (correctly) flagged.
+
+## Measured on this project's development Mac (Apple silicon, 10 cores, release build)
 
 | | |
 |---|---|
-| Extractor speed | 11 MB/s at 2 bits/byte credited · 1.7 MB/s at 0.1 · 165 KB/s at 0.01 (needing ~165 MB/s raw) |
-| CPU jitter alone | worst-window ≈ 0.54 bits/byte measured, 0.16 credited → **~16 KB/s** of extracted key, passing all full-entropy tests |
+| Extraction, fast raw input | 1 core → 8 cores: 1.1 → 1.8 MB/s at 0.1 bits/byte credited · 327 → 642 KB/s at 0.03 · 102 → 186 KB/s at 0.01. Above this, per-byte raw health tests and raw I/O dominate. |
+| CPU jitter alone | worst-window ≈ 0.5–0.9 bits/byte measured, 0.16–0.27 credited → **~14–26 KB/s** of extracted key, passing all full-entropy tests |
 
-The camera at ~27 MB/s raw contributes roughly 25–150 KB/s depending on how much noise survives its processing. The microphone contributes a few KB/s.
+A camera supplies ~40 MB/s of raw differences at 720p (~90 MB/s at 1080p), so with parallel extraction **the camera's own noise level is the limit**: roughly 50 KB/s at 0.01 bits/byte credited, ~150 KB/s at 0.03, and more for noisier sensors. The microphone adds a few KB/s.
+
 
 ## Why not an online randomness service?
 

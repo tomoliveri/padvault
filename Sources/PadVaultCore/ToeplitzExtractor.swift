@@ -115,6 +115,26 @@ public struct ToeplitzExtractor: Sendable {
         for w in 0..<n { words[w] = 0 }
     }
 
+    /// Blocks extracted per batch: one per core, up to 8.
+    public static var defaultParallelism: Int { max(1, min(8, ProcessInfo.processInfo.activeProcessorCount)) }
+
+    /// Extracts `count` consecutive blocks, in parallel across cores. Blocks are
+    /// independent and the seed table is read-only, so this is safe and gives
+    /// identical output to extracting them one by one.
+    public func extract(blocks count: Int, from input: UnsafeRawPointer, into output: UnsafeMutableRawPointer) {
+        guard count > 1 else {
+            extract(input, into: output)
+            return
+        }
+        let inAddress = UInt(bitPattern: input), outAddress = UInt(bitPattern: output)
+        let inStride = UInt(inputBytes), outStride = UInt(outputBytes)
+        DispatchQueue.concurrentPerform(iterations: count) { i in
+            extract(
+                UnsafeRawPointer(bitPattern: inAddress + UInt(i) * inStride)!,
+                into: UnsafeMutableRawPointer(bitPattern: outAddress + UInt(i) * outStride)!)
+        }
+    }
+
     /// Reference definition, one bit at a time (used by tests).
     func extractNaive(_ input: [UInt8], seed: [UInt8]) -> [UInt8] {
         func bit(_ a: [UInt8], _ i: Int) -> UInt8 { (a[i >> 3] >> UInt8(i & 7)) & 1 }
@@ -139,21 +159,25 @@ public final class ExtractedSource: EntropySource {
     private var position = 0
     public let entropyPerByte: Double
 
+    private let batch: Int
+
     public var name: String { inner.name }
     public var isPhysical: Bool { inner.isPhysical }
 
-    /// `seed` must come from a source independent of `inner`.
+    /// `seed` must come from a source independent of `inner`. `parallelism`
+    /// blocks are gathered per refill and extracted concurrently.
     public init(
         _ inner: any EntropySource, entropyPerByte: Double, seed: [UInt8],
-        blockBytes: Int? = nil
+        blockBytes: Int? = nil, parallelism: Int = ToeplitzExtractor.defaultParallelism
     ) throws {
         let blockBytes = blockBytes ?? ToeplitzExtractor.blockBytes(entropyPerByte: entropyPerByte)
         self.inner = inner
         self.entropyPerByte = entropyPerByte
+        batch = max(1, parallelism)
         let out = ToeplitzExtractor.outputBytes(inputBytes: blockBytes, entropyPerByte: entropyPerByte)
         extractor = try ToeplitzExtractor(inputBytes: blockBytes, outputBytes: out, seed: seed)
-        inBuf = SecureBuffer(count: blockBytes)
-        outBuf = SecureBuffer(count: out)
+        inBuf = SecureBuffer(count: blockBytes * batch)
+        outBuf = SecureBuffer(count: out * batch)
     }
 
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
@@ -162,9 +186,9 @@ public final class ExtractedSource: EntropySource {
         while done < buffer.count {
             if position == available {
                 try inner.fill(inBuf.buffer)
-                extractor.extract(inBuf.base, into: outBuf.base)
+                extractor.extract(blocks: batch, from: inBuf.base, into: outBuf.base)
                 inBuf.wipe()
-                available = extractor.outputBytes
+                available = extractor.outputBytes * batch
                 position = 0
             }
             let n = min(available - position, buffer.count - done)
@@ -192,6 +216,8 @@ public final class PooledExtractedSource: EntropySource {
     private var available = 0
     private var position = 0
 
+    private let batch: Int
+
     public var name: String { "pooled sensors" }
     public var isPhysical: Bool { inputs.contains { $0.isPhysical } }
     public var blockBytes: Int { sliceBytes.reduce(0, +) }
@@ -211,7 +237,11 @@ public final class PooledExtractedSource: EntropySource {
         return sizes
     }
 
-    public init(_ sources: [(source: any EntropySource, entropyPerByte: Double, bytesPerSecond: Double)]) throws {
+    public init(
+        _ sources: [(source: any EntropySource, entropyPerByte: Double, bytesPerSecond: Double)],
+        parallelism: Int = ToeplitzExtractor.defaultParallelism
+    ) throws {
+        batch = max(1, parallelism)
         inputs = sources.map(\.source)
         sliceBytes = Self.slices(for: sources.map { ($0.entropyPerByte, $0.bytesPerSecond) })
         let credited = zip(sliceBytes, sources).reduce(0.0) { $0 + Double($1.0) * $1.1.entropyPerByte }
@@ -219,8 +249,8 @@ public final class PooledExtractedSource: EntropySource {
         let out = max(0, (Int(credited.rounded(.down)) - 2 * ToeplitzExtractor.defaultSecurityBits) / 64 * 8)
         let seed = try RawSourcePipeline.systemBytes(ToeplitzExtractor.seedBytes(inputBytes: block, outputBytes: out))
         extractor = try ToeplitzExtractor(inputBytes: block, outputBytes: out, seed: seed)
-        inBuf = SecureBuffer(count: block)
-        outBuf = SecureBuffer(count: out)
+        inBuf = SecureBuffer(count: block * batch)
+        outBuf = SecureBuffer(count: out * batch)
     }
 
     public func fill(_ buffer: UnsafeMutableRawBufferPointer) throws {
@@ -229,13 +259,15 @@ public final class PooledExtractedSource: EntropySource {
         while done < buffer.count {
             if position == available {
                 var offset = 0
-                for (source, size) in zip(inputs, sliceBytes) {
-                    try source.fill(UnsafeMutableRawBufferPointer(start: inBuf.base + offset, count: size))
-                    offset += size
+                for _ in 0..<batch {
+                    for (source, size) in zip(inputs, sliceBytes) {
+                        try source.fill(UnsafeMutableRawBufferPointer(start: inBuf.base + offset, count: size))
+                        offset += size
+                    }
                 }
-                extractor.extract(inBuf.base, into: outBuf.base)
+                extractor.extract(blocks: batch, from: inBuf.base, into: outBuf.base)
                 inBuf.wipe()
-                available = extractor.outputBytes
+                available = extractor.outputBytes * batch
                 position = 0
             }
             let n = min(available - position, buffer.count - done)
