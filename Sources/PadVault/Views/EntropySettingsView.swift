@@ -10,6 +10,8 @@ struct EntropySettingsView: View {
     @ViewState private var profile = HardwareProfile.conditioned
     @ViewState private var useSystem = true
     @ViewState private var useWebcam = false
+    @ViewState private var autoDetect = true
+    @ViewState private var detected: [DetectedTRNG] = []
     @ViewState private var devices: [String] = []
     @ViewState private var reports: [EntropyReport] = []
     @ViewState private var testError: String?
@@ -18,7 +20,19 @@ struct EntropySettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Hardware TRNG (USB)", isOn: $useHardware)
+                Toggle("Auto-detect hardware TRNGs (OneRNG, TrueRNG)", isOn: $autoDetect)
+                    .disabled(useHardware)
+                if autoDetect && !useHardware {
+                    if let d = detected.first {
+                        Label("Detected \(d.model) at \(d.devicePath) → \(d.profile.title)", systemImage: "cpu")
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("No known TRNG connected. Plug one in and click Refresh.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Refresh") { detected = TRNGDetector.detect() }
+                }
+                Toggle("Pin a specific TRNG device", isOn: $useHardware)
                 if useHardware {
                     LabeledContent("Device") {
                         HStack {
@@ -58,6 +72,10 @@ struct EntropySettingsView: View {
                 summary
                 HStack {
                     Spacer()
+                    Button("Restore Secure Defaults") {
+                        state.entropy = .recommended
+                        load()
+                    }
                     Button("Apply") { state.entropy = current }.disabled(!current.isValid)
                 }
             } header: {
@@ -98,11 +116,14 @@ struct EntropySettingsView: View {
     }
 
     @ViewBuilder private var summary: some View {
-        let c = current
+        let c = current.resolved(detected: detected)
         if !c.isValid {
             WarningText(text: "Enable at least one source.")
         } else if !c.isInformationTheoretic {
-            WarningText(text: "No physical source: keys will be only computationally secure.")
+            WarningText(
+                text:
+                    "No physical source available: PadVault will refuse to make keys unless you explicitly allow computational-only (/dev/random) keys."
+            )
         } else if c.relyOnExperimental {
             WarningText(text: "The webcam is the only physical source. It's experimental, so prefer adding a hardware TRNG.")
         } else {
@@ -131,12 +152,14 @@ struct EntropySettingsView: View {
     private var current: EntropyConfiguration {
         EntropyConfiguration(
             hardware: useHardware ? .init(devicePath: devicePath, profile: profile) : nil,
-            useSystem: useSystem, useWebcam: useWebcam)
+            useSystem: useSystem, useWebcam: useWebcam, autoDetectHardware: autoDetect)
     }
 
     private func load() {
         devices = EntropyConfiguration.availableSerialDevices()
+        detected = TRNGDetector.detect()
         let e = state.entropy
+        autoDetect = e.autoDetectHardware
         useHardware = e.hardware != nil
         devicePath = e.hardware?.devicePath ?? ""
         profile = e.hardware?.profile ?? .conditioned

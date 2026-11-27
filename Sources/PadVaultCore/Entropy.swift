@@ -330,31 +330,58 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
     public var useSystem: Bool
     /// Experimental: image-sensor noise from the default camera.
     public var useWebcam: Bool
+    /// When no device is pinned, use the best plugged-in known TRNG (see `TRNGDetector`).
+    public var autoDetectHardware: Bool
 
-    public init(hardware: Hardware? = nil, useSystem: Bool = true, useWebcam: Bool = false) {
+    public init(
+        hardware: Hardware? = nil, useSystem: Bool = true, useWebcam: Bool = false,
+        autoDetectHardware: Bool = true
+    ) {
         self.hardware = hardware
         self.useSystem = useSystem
         self.useWebcam = useWebcam
+        self.autoDetectHardware = autoDetectHardware
     }
 
     public static let systemDevicePath = "/dev/random"
-    public static let system = EntropyConfiguration()
+
+    /// The secure default: any detected hardware TRNG ⊕ `/dev/random`.
+    public static let recommended = EntropyConfiguration()
+
+    /// `/dev/random` only. Computationally secure; for tests and explicit opt-in.
+    public static let system = EntropyConfiguration(autoDetectHardware: false)
+
+    /// This configuration with an auto-detected TRNG filled in (if any).
+    public func resolved(detected: [DetectedTRNG]? = nil) -> EntropyConfiguration {
+        guard hardware == nil, autoDetectHardware,
+            let d = (detected ?? TRNGDetector.detect()).first
+        else { return self }
+        var copy = self
+        copy.hardware = Hardware(devicePath: d.devicePath, profile: d.profile)
+        return copy
+    }
 
     public static func hardware(devicePath: String, profile: HardwareProfile = .conditioned) -> EntropyConfiguration {
-        EntropyConfiguration(hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: false)
+        EntropyConfiguration(
+            hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: false, autoDetectHardware: false)
     }
 
     public static func mixed(devicePath: String, profile: HardwareProfile = .conditioned) -> EntropyConfiguration {
-        EntropyConfiguration(hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: true)
+        EntropyConfiguration(
+            hardware: Hardware(devicePath: devicePath, profile: profile), useSystem: true, autoDetectHardware: false)
     }
 
     public var isValid: Bool {
-        (hardware.map { !$0.devicePath.isEmpty } ?? false) || useSystem || useWebcam
+        (hardware.map { !$0.devicePath.isEmpty } ?? false) || useSystem || useWebcam || autoDetectHardware
     }
 
     public var title: String {
         var parts: [String] = []
-        if let h = hardware { parts.append("TRNG (\((h.devicePath as NSString).lastPathComponent))") }
+        if let h = hardware {
+            parts.append("TRNG (\((h.devicePath as NSString).lastPathComponent))")
+        } else if autoDetectHardware {
+            parts.append("auto-detected TRNG")
+        }
         if useWebcam { parts.append("Webcam noise") }
         if useSystem { parts.append("System (/dev/random)") }
         return parts.isEmpty ? "None" : parts.joined(separator: " ⊕ ")
@@ -366,8 +393,19 @@ public struct EntropyConfiguration: Codable, Sendable, Hashable {
     /// True when the only physical source is the experimental webcam source.
     public var relyOnExperimental: Bool { hardware == nil && useWebcam }
 
+    /// Builds the pipeline, resolving auto-detection first.
     public func makeSource() throws -> EntropyPipeline {
-        guard isValid else { throw PadVaultError.invalidRequest("Select at least one entropy source.") }
+        let config = resolved()
+        guard config.hardware != nil || !autoDetectHardware || useSystem || useWebcam else {
+            throw PadVaultError.invalidRequest("No hardware TRNG detected and no other source enabled.")
+        }
+        return try config.buildPipeline()
+    }
+
+    private func buildPipeline() throws -> EntropyPipeline {
+        guard hardware != nil || useSystem || useWebcam else {
+            throw PadVaultError.invalidRequest("Select at least one entropy source.")
+        }
         var outputs: [any EntropySource] = []
         var monitors: [HealthTestedSource] = []
         if let h = hardware {

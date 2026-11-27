@@ -101,7 +101,7 @@ Enable any combination of sources (Entropy & Ledger in the sidebar). **All enabl
 | Webcam sensor noise (*experimental*) | Yes, if the entropy estimate holds | Frame-to-frame sensor noise → entropy estimate with a 2× margin → Toeplitz extractor. Frames are never stored. Use it as an *extra* source. |
 | System `/dev/random` | **No** | Kernel CSPRNG. Keep it on as a safety net. |
 
-**Recommended:** OneRNG + `/dev/random` (optionally + webcam). Raw physical noise is never hashed. It goes through a Toeplitz-matrix randomness extractor, whose guarantee (the Leftover Hash Lemma) is information-theoretic. Online randomness services are deliberately unsupported: the remote side sees your key, and transport is TLS.
+**Secure by default:** out of the box PadVault **auto-detects a plugged-in OneRNG or TrueRNG** (by USB ID) and XORs it with `/dev/random`. A OneRNG is automatically switched to raw mode and run through the extractor. If no physical source is available, PadVault **refuses to generate keys** unless you explicitly allow computational-only keys for that operation. The webcam stays opt-in (experimental, needs camera permission). Raw physical noise is never hashed. It goes through a Toeplitz-matrix randomness extractor, whose guarantee (the Leftover Hash Lemma) is information-theoretic. Online randomness services are deliberately unsupported: the remote side sees your key, and transport is TLS.
 
 See [docs/ENTROPY.md](docs/ENTROPY.md) for the pipeline, device notes, throughput, and what the health tests can and can't tell you.
 

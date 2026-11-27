@@ -16,6 +16,7 @@ public enum PadVaultError: Error, LocalizedError, Equatable, Sendable {
     case process(String, Int32, String)
     case ramDisk(String)
     case invalidRequest(String)
+    case computationalEntropyOnly(String)
 
     public var errorDescription: String? {
         switch self {
@@ -50,6 +51,9 @@ public enum PadVaultError: Error, LocalizedError, Equatable, Sendable {
             return "RAM disk: \(why)"
         case let .invalidRequest(why):
             return why
+        case let .computationalEntropyOnly(sources):
+            return
+                "No physical entropy source is available (using: \(sources)). Keys would be only computationally secure, which is the very assumption PadVault exists to avoid. Connect a hardware TRNG, or explicitly allow computational-only keys."
         }
     }
 }

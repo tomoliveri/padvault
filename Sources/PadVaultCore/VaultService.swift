@@ -24,16 +24,21 @@ public struct CreateVaultRequest: Sendable {
     public var vaultURL: URL
     public var keyDestination: KeyDestination
     public var entropy: EntropyConfiguration
+    /// Secure by default: refuse to generate keys without a physical entropy
+    /// source unless the user explicitly allows computational-only keys.
+    public var allowComputationalEntropy: Bool
 
     public init(
         contents: Contents, capacity: UInt64?, vaultURL: URL,
-        keyDestination: KeyDestination, entropy: EntropyConfiguration
+        keyDestination: KeyDestination, entropy: EntropyConfiguration,
+        allowComputationalEntropy: Bool = false
     ) {
         self.contents = contents
         self.capacity = capacity
         self.vaultURL = vaultURL
         self.keyDestination = keyDestination
         self.entropy = entropy
+        self.allowComputationalEntropy = allowComputationalEntropy
     }
 }
 
@@ -63,10 +68,17 @@ public struct LockRequest: Sendable {
     public var destination: KeyDestination
     public var entropy: EntropyConfiguration
 
-    public init(session: Session, destination: KeyDestination, entropy: EntropyConfiguration) {
+    /// See `CreateVaultRequest.allowComputationalEntropy`.
+    public var allowComputationalEntropy: Bool
+
+    public init(
+        session: Session, destination: KeyDestination, entropy: EntropyConfiguration,
+        allowComputationalEntropy: Bool = false
+    ) {
         self.session = session
         self.destination = destination
         self.entropy = entropy
+        self.allowComputationalEntropy = allowComputationalEntropy
     }
 }
 
@@ -113,6 +125,7 @@ public final class VaultService: @unchecked Sendable {
     // MARK: - Create
 
     public func createVault(_ req: CreateVaultRequest, progress: @escaping ProgressHandler) throws -> CreateVaultResult {
+        let entropyConfig = try checkedEntropy(req.entropy, allowComputational: req.allowComputationalEntropy)
         let fm = FileManager.default
         guard !fm.fileExists(atPath: req.vaultURL.path) else {
             throw PadVaultError.invalidRequest("\(req.vaultURL.lastPathComponent) already exists.")
@@ -132,8 +145,8 @@ public final class VaultService: @unchecked Sendable {
         try checkFreeSpace(req.vaultURL, OTPEngine.vaultFileSize(forCapacity: capacity))
         for f in req.keyDestination.files { try checkFreeSpace(f, UInt64(KeyFileHeader.size) + padLength) }
 
-        var notes = notesFor(entropy: req.entropy, vault: req.vaultURL, keys: req.keyDestination.files)
-        let entropy = try req.entropy.makeSource()
+        var notes = notesFor(entropy: entropyConfig, vault: req.vaultURL, keys: req.keyDestination.files)
+        let entropy = try entropyConfig.makeSource()
         let engine = OTPEngine(ledger: ledger)
         var keyCreated = false
         do {
@@ -229,6 +242,7 @@ public final class VaultService: @unchecked Sendable {
     // MARK: - Lock & Re-key
 
     public func lock(_ req: LockRequest, progress: @escaping ProgressHandler) throws -> LockResult {
+        let entropyConfig = try checkedEntropy(req.entropy, allowComputational: req.allowComputationalEntropy)
         let s = req.session
         let mount = URL(fileURLWithPath: s.disk.mountPoint)
         guard RAMDiskManager.isAttached(s.disk) else {
@@ -266,9 +280,9 @@ public final class VaultService: @unchecked Sendable {
         try checkFreeSpace(tempVault, OTPEngine.vaultFileSize(forCapacity: capacity))
         for f in tempKeys.files { try checkFreeSpace(f, UInt64(KeyFileHeader.size) + padLength) }
 
-        var notes = notesFor(entropy: req.entropy, vault: s.vaultURL, keys: req.destination.files)
+        var notes = notesFor(entropy: entropyConfig, vault: s.vaultURL, keys: req.destination.files)
         let engine = OTPEngine(ledger: ledger)
-        let entropy = try req.entropy.makeSource()
+        let entropy = try entropyConfig.makeSource()
         let newKeyID: KeyID
         do {
             newKeyID = try KeyGenerator.generate(
@@ -380,6 +394,15 @@ public final class VaultService: @unchecked Sendable {
                 "Not enough space on the volume for \(file.lastPathComponent): need \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary))."
             )
         }
+    }
+
+    /// Resolves auto-detection and enforces the physical-entropy requirement.
+    private func checkedEntropy(_ config: EntropyConfiguration, allowComputational: Bool) throws -> EntropyConfiguration {
+        let resolved = config.resolved()
+        guard resolved.isInformationTheoretic || allowComputational else {
+            throw PadVaultError.computationalEntropyOnly(resolved.title)
+        }
+        return resolved
     }
 
     private func notesFor(entropy: EntropyConfiguration, vault: URL, keys: [URL]) -> [String] {

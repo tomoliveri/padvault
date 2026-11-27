@@ -13,6 +13,13 @@ PadVault can combine several sources. **Every enabled source is XORed together**
 
 Pads are information-theoretically secure only if at least one *physical* source is enabled and honest. No hash function appears anywhere in this chain.
 
+## Secure defaults
+
+- **Default sources:** auto-detected hardware TRNG ⊕ `/dev/random`. Known devices are recognised by USB vendor/product ID: OneRNG `1d50:6086` (raw mode + extractor), TrueRNG `04d8:f5fe` and TrueRNGpro `16d0:0aa0` (conditioned). If several are present, open hardware is preferred. A device you pin manually always wins over auto-detection.
+- **No physical source, no key.** Creating a vault or re-keying fails with "No physical entropy source" unless the request explicitly allows computational-only keys. The app asks every time, and Cancel is the default button. This is enforced in `VaultService`, not just the UI.
+- **Webcam: opt-in.** It's experimental, prompts for camera permission and lights the camera, so it is never turned on silently.
+- *Entropy & Ledger → Restore Secure Defaults* returns to this configuration. Settings saved by 0.1.x are ignored after upgrading, so every install starts here.
+
 ## Why not an online randomness service?
 
 Services such as random.org, the ANU quantum RNG, the NIST Randomness Beacon and drand are deliberately unsupported:

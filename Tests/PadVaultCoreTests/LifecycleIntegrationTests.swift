@@ -23,7 +23,7 @@ struct LifecycleIntegrationTests {
         let created = try service.createVault(
             .init(
                 contents: .folder(src), capacity: nil, vaultURL: vault,
-                keyDestination: .keyFile(key), entropy: .system)
+                keyDestination: .keyFile(key), entropy: .system, allowComputationalEntropy: true)
         ) { _ in }
         #expect(service.ledger.isConsumed(created.keyID))
 
@@ -38,7 +38,9 @@ struct LifecycleIntegrationTests {
         try Data("new".utf8).write(to: mount.appendingPathComponent("added.txt"))
 
         let oldKeyBytes = try readAll(key)
-        let locked = try service.lock(.init(session: session, destination: .keyFile(key), entropy: .system)) { _ in }
+        let locked = try service.lock(
+            .init(session: session, destination: .keyFile(key), entropy: .system, allowComputationalEntropy: true)
+        ) { _ in }
         #expect(locked.newKeyID != created.keyID)
         #expect(service.ledger.isDestroyed(created.keyID))
         #expect(try readAll(key) != oldKeyBytes, "old key replaced")
@@ -67,14 +69,14 @@ struct LifecycleIntegrationTests {
         _ = try service.createVault(
             .init(
                 contents: .empty, capacity: 2 << 20, vaultURL: vault,
-                keyDestination: .shares(threshold: 2, urls: shares), entropy: .system)
+                keyDestination: .shares(threshold: 2, urls: shares), entropy: .system, allowComputationalEntropy: true)
         ) { _ in }
         let session = try service.unlock(.init(vaultURL: vault, key: .shares([shares[1], shares[2]]), workspaceBytes: 0)) { _ in }
         try Data("x".utf8).write(to: URL(fileURLWithPath: session.disk.mountPoint).appendingPathComponent("x.txt"))
         let result = try service.lock(
             .init(
                 session: session, destination: .shares(threshold: 2, urls: shares),
-                entropy: .system)
+                entropy: .system, allowComputationalEntropy: true)
         ) { _ in }
         // Share 1 was not supplied but sits at a destination path with the same key ID,
         // so it is retired too: all three old shares are erased, none left behind.

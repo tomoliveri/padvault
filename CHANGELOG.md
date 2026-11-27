@@ -4,15 +4,22 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-27
+
+### Security
+- **Secure by default:** known hardware TRNGs (OneRNG, TrueRNG, TrueRNGpro) are auto-detected by USB ID and XORed with `/dev/random`.
+- Vault creation and re-keying are **refused without a physical entropy source** unless computational-only keys are explicitly allowed. This is enforced in the engine; the app asks each time and defaults to Cancel.
+
 ### Added
 - Toeplitz-matrix randomness extractor (information-theoretic, via the Leftover Hash Lemma) and a raw-source pipeline: min-entropy estimate with a 2× margin, health tests tuned to the credited entropy, extraction, then full-entropy health tests.
 - OneRNG support in raw avalanche mode (`cmd4`), bypassing the device's CRC whitener.
 - Generic raw-noise serial device profile.
 - Experimental webcam sensor-noise entropy source (temporal luma differences; frames never stored).
 - Entropy sources can now be combined freely; every enabled source is XORed.
+- "Restore Secure Defaults" in Entropy & Ledger.
 
 ### Changed
-- `EntropyConfiguration` is now a struct (hardware + profile, system, webcam). Saved settings from 0.1.0 fall back to System.
+- `EntropyConfiguration` is now a struct (hardware + profile, auto-detect, system, webcam). Settings saved by 0.1.0 are ignored; every install starts from the recommended configuration.
 - Health-test cut-offs scale with the credited entropy; raw stages check the min-entropy estimate continuously.
 
 ## [0.1.0] - 2026-11-27
@@ -26,3 +33,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - RAM-disk unlock (APFS, Spotlight and FSEvents logging disabled), Lock & Re-Key with overwrite+unlink of the old key, Burn Session, and raw-device zeroing before eject.
 - SwiftUI app: Create, Unlock, session banner, Entropy & Ledger, and the threat-model explainer.
 - Swift Testing suites plus an opt-in RAM-disk lifecycle integration suite.
+
+[Unreleased]: https://github.com/tomoliveri/padvault/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/tomoliveri/padvault/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/tomoliveri/padvault/releases/tag/v0.1.0

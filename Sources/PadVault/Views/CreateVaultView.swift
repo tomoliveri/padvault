@@ -171,20 +171,27 @@ struct EntropySummary: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
+        let resolved = state.entropy.resolved()
         LabeledContent("Entropy source") {
             HStack {
-                Text(state.entropy.title)
+                Text(resolved.title)
                 Button("Change…") { state.selection = .entropy }.buttonStyle(.link)
             }
         }
-        if !state.entropy.isInformationTheoretic {
+        if !resolved.isInformationTheoretic {
             WarningText(
                 text:
-                    "macOS /dev/random is a kernel CSPRNG. Keys from it are only computationally secure, which is the very assumption PadVault exists to avoid. Connect a hardware TRNG for information-theoretic security."
+                    "No physical entropy source detected. PadVault will ask before making keys from macOS /dev/random alone (a kernel CSPRNG, only computationally secure). Connect a hardware TRNG such as a OneRNG for information-theoretic keys."
             )
-        } else if state.entropy.relyOnExperimental {
+        } else if resolved.relyOnExperimental {
             WarningText(
                 text: "The only physical entropy source is the experimental webcam source. Prefer adding a hardware TRNG.")
+        } else if state.entropy.hardware == nil, let h = resolved.hardware {
+            Label(
+                "Using auto-detected \(h.profile == .oneRNGRaw ? "OneRNG (raw → extractor)" : "TRNG") at \(h.devicePath)",
+                systemImage: "checkmark.seal.fill"
+            )
+            .foregroundStyle(.green)
         }
     }
 }
